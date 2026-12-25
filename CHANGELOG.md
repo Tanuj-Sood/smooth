@@ -10,6 +10,9 @@ those who use Smooth: what they will notice, in plain words.
 - Optional synced lyrics in the pill and player, from LRCLIB. Off by default.
 - A Bluetooth device that has just connected shows in the pill with its battery.
 - Custom JSON metric widgets: up to twelve readings from files or HTTPS addresses, on their own island and panel.
+- A wireless mouse on a 2.4 GHz dongle shows its battery beside the laptop's in the status island. Logitech, Razer and the
+  Pulsar/ATK/Lamzu family of receivers are asked directly; nothing is shown when no mouse answers. There is a switch under
+  *Settings → Bar*.
 - Search understands `focus 25` and unit conversions such as `10 km to miles`.
 
 ## 0.4.0

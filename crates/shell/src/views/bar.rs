@@ -267,7 +267,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
-            let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+            let mut now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+            if let Some(m) = &st.mouse {
+                now += &format!(", {} {}%", m.name, m.percent);
+            }
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
                 if !st.in_use.microphone.is_empty() {
                     f.icon(g::MIC, 13.0, c.warn);
@@ -285,6 +288,24 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
                     f.gap(3.0);
                     f.sized(&format!("{}%", b.percent), "88%", 12.5, 400, c.dim);
+                }
+                if let Some(m) = &st.mouse {
+                    f.gap(8.0);
+                    let low = m.percent <= 15 && m.charging != Some(true);
+                    let ink = if st.mouse_stale {
+                        c.dim
+                    } else if low {
+                        c.bad
+                    } else {
+                        c.text
+                    };
+                    f.icon(g::MOUSE, 15.0, ink);
+                    f.gap(3.0);
+                    f.sized(&format!("{}%", m.percent), "88%", 12.5, 400, if low && !st.mouse_stale { c.bad } else { c.dim });
+                    if m.charging == Some(true) && !st.mouse_stale {
+                        f.gap(2.0);
+                        f.icon(g::BOLT, 11.0, c.accent);
+                    }
                 }
             });
             let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));

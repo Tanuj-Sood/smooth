@@ -375,6 +375,9 @@ pub struct State {
     pub sound: os::audio::Sound,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
+    pub mouse: Option<os::mouse::Mouse>,
+    /// The mouse did not answer the last look; its level is the last known.
+    pub mouse_stale: bool,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
@@ -464,6 +467,8 @@ impl State {
             sound: Default::default(),
             net: Default::default(),
             battery: None,
+            mouse: None,
+            mouse_stale: false,
             screens: vec![],
             mode: None,
             plans: vec![],

@@ -489,3 +489,5 @@ No custom widgets yet = Brak własnych widżetów
 Add them in config.toml; see the example in settings = Dodaj je w config.toml; przykład jest w ustawieniach
 No reading = Brak odczytu
 Add [[widgets]] entries to config.toml: name, source (JSON file or https address), path, unit and link. At most twelve, refreshed at most every five minutes. = Dodaj wpisy [[widgets]] w config.toml: name, source (plik JSON lub adres https), path, unit i link. Najwyżej dwanaście, odświeżane najczęstszej co pięć minut.
+Mouse battery = Bateria myszy
+A wireless mouse's charge beside the laptop's, asked of its dongle every few minutes = Poziom baterii myszy bezprzewodowej obok baterii laptopa, odczytywany z odbiornika co kilka minut

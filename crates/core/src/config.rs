@@ -170,6 +170,9 @@ pub struct Bar {
     pub reserve_space: bool,
     pub magnify: bool,
     pub labels: bool,
+    /// A wireless mouse's battery beside the laptop's, asked of its
+    /// dongle every few minutes. Nothing is shown when no mouse answers.
+    pub mouse_battery: bool,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
@@ -320,6 +323,7 @@ impl Default for Bar {
             reserve_space: true,
             magnify: true,
             labels: true,
+            mouse_battery: true,
             pins: None,
             hidden_apps: vec![],
             icons: BTreeMap::new(),

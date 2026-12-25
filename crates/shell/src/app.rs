@@ -69,6 +69,8 @@ pub enum Tick {
     Github,
     Limits,
     Widgets,
+    /// Ask the mouse dongle how much charge is left.
+    Mouse,
     Agents,
     /// Is there a new version?
     Update,
@@ -298,7 +300,7 @@ impl App {
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Widgets, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Widgets, Tick::Mouse, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
         a.arrived();
@@ -608,6 +610,12 @@ impl App {
                     self.after(Tick::Widgets, mins as u64 * 60_000);
                 }
             }
+            Tick::Mouse => {
+                if self.st.cfg.bar.mouse_battery {
+                    jobs::mouse(&self.link);
+                    self.after(Tick::Mouse, 5 * 60_000);
+                }
+            }
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
                 let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
                 if now != self.agents_at {
@@ -876,6 +884,18 @@ impl App {
                 if key == st.lyrics_for {
                     st.lyrics = found;
                     self.dirty |= topic::MEDIA;
+                }
+            }
+            Msg::Mouse(m) => {
+                // No answer keeps the last level, dimmed: the mouse is
+                // asleep or off, not gone.
+                let stale = m.is_none() && st.mouse.is_some();
+                if m.is_some() {
+                    st.mouse = m;
+                }
+                if stale != st.mouse_stale {
+                    st.mouse_stale = stale;
+                    self.dirty |= topic::NET;
                 }
             }
             Msg::Readings(v) => {
@@ -1819,6 +1839,14 @@ impl App {
         if was.feeds.calendars != now.feeds.calendars {
             self.st.events.clear();
             self.later(Tick::Calendars, 0);
+        }
+        if was.bar.mouse_battery != now.bar.mouse_battery {
+            if now.bar.mouse_battery {
+                self.after(Tick::Mouse, 0);
+            } else {
+                self.cancel(Tick::Mouse);
+                self.st.mouse = None;
+            }
         }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
