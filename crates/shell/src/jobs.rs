@@ -1,13 +1,16 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
 use smooth_core::agents::Agent;
 use smooth_core::color::Color;
+use smooth_core::config::WidgetCfg;
 use smooth_core::date::{self, Date};
 use smooth_core::feeds::{self, Town, Weather};
 use smooth_core::i18n::tr;
 use smooth_core::ics::{self, Event};
+use smooth_core::lyrics::{self, Lyrics};
 use smooth_core::removal::Remove;
 use smooth_core::stash::{is_shot, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
+use smooth_core::widgets::{self, Reading};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use smooth_platform::util::{data_dir, hwnd, thread, to_local};
@@ -42,7 +45,10 @@ pub enum Msg {
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
-    Pins(Vec<String>),
+    /// Installed apps changed on this computer.
+    AppsChanged,
+    /// What is pinned to the Windows taskbar.
+    Pins(Vec<smooth_core::tasks::Shortcut>),
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
@@ -50,12 +56,11 @@ pub enum Msg {
     Towns(Vec<Town>),
     Events(Vec<Event>),
     Github(Vec<(Date, u8, u32)>),
+    Lyrics(String, Option<Lyrics>),
+    Readings(Vec<Reading>),
+    Mouse(Option<os::mouse::Mouse>),
     Limits(Vec<Plan>, Found),
     Release(crate::update::Answer),
-    /// How much of the new version is here, 0–1.
-    Fetched(f32),
-    /// It is in place, or what went wrong.
-    Updated(Result<(), String>),
     /// The threads of T3 Code, if they could be read.
     Agents(Option<Vec<Agent>>),
     /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
@@ -131,6 +136,7 @@ pub fn clips(link: &Link) -> Sender<()> {
     let (tx, rx) = channel::<()>();
     let link = link.clone();
     thread("clipboard", move || {
+        let mut sequence = 0;
         while rx.recv().is_ok() {
             // Of several in a row only the last is still there.
             while rx.try_recv().is_ok() {}
@@ -141,7 +147,7 @@ pub fn clips(link: &Link) -> Sender<()> {
             // Asked first: the program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
             let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read(0).and_then(|c| match c {
+            let c = os::clipboard::read_changed(0, &mut sequence).and_then(|c| match c {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
                 os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
@@ -205,9 +211,12 @@ pub fn stats(link: &Link) -> Sender<Option<bool>> {
     tx
 }
 
+static APPS: AtomicU64 = AtomicU64::new(0);
 pub fn apps(link: &Link) {
     let link = link.clone();
+    let turn = APPS.fetch_add(1, SeqCst) + 1;
     thread("apps", move || {
+        // Quick to read, so the bar does not wait for the list of apps to have its pins.
         link.send(Msg::Pins(os::apps::taskbar_pins()));
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
@@ -217,7 +226,10 @@ pub fn apps(link: &Link) {
             }
         }
         v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
-        link.send(Msg::Apps(v));
+        // A newer scan has started in the meantime.
+        if APPS.load(SeqCst) == turn {
+            link.send(Msg::Apps(v));
+        }
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
@@ -459,4 +471,49 @@ pub fn choose_icon(link: &Link, id: String) {
             link.send(Msg::ChosenIcon(id, p));
         }
     });
+}
+
+/// Synced lyrics for one song. Fetched once per song change, only when the
+/// user switched lyrics on; the answer is size-capped before parsing.
+pub fn lyrics(link: &Link, key: String, url: String) {
+    let link = link.clone();
+    thread("lyrics", move || {
+        let found = os::web::get_limited(&url, 512 << 10).ok().and_then(|j| lyrics::from_lrclib(&j));
+        link.send(Msg::Lyrics(key, found));
+    });
+}
+
+/// Custom metric widgets. At most twelve small JSON documents, each capped
+/// at a megabyte, read only while their island is on the bar or open.
+pub fn widgets(link: &Link, cfgs: Vec<WidgetCfg>) {
+    let link = link.clone();
+    thread("widgets", move || {
+        let at = os::util::now();
+        let readings = cfgs
+            .iter()
+            .map(|c| {
+                let text = if c.source.starts_with("https://") { os::web::get_limited(&c.source, 1 << 20).unwrap_or_default() } else { read_capped(&c.source, 1 << 20) };
+                let value = widgets::extract(&text, &c.path);
+                Reading { name: c.name.clone(), value: value.clone().unwrap_or_default(), unit: c.unit.clone(), link: c.link.clone(), at, ok: value.is_some() }
+            })
+            .collect();
+        link.send(Msg::Readings(readings));
+    });
+}
+
+/// A wireless mouse's battery, asked of its dongle. One look every few
+/// minutes on a worker thread; nothing stays open between looks.
+pub fn mouse(link: &Link) {
+    let link = link.clone();
+    thread("mouse", move || {
+        link.send(Msg::Mouse(os::mouse::battery()));
+    });
+}
+
+fn read_capped(path: &str, limit: u64) -> String {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let mut b = Vec::new();
+    let _ = f.by_ref().take(limit).read_to_end(&mut b);
+    String::from_utf8_lossy(&b).into_owned()
 }

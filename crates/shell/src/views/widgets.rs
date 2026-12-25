@@ -31,6 +31,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
+            Island::Custom => (380.0, (PAD * 2.0 + 34.0 + st.cfg.widgets.len().max(1) as f32 * 58.0).min(max)),
             Island::Apps => {
                 let n = st.tasks.len().saturating_sub(ctx.apps).max(1);
                 (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
@@ -140,6 +141,31 @@ pub fn draw(ui: &mut Ui, w: &What) {
             a.cut_bottom(10.0);
             ui.button(foot, None, tr("Personalisation"), Kind::Normal, Act::Url("ms-settings:personalization-background".into()));
             ui.out.body = Some((a, st.wallpapers.len().div_ceil(3) as f32 * 88.0));
+        }
+        Island::Custom => {
+            title(ui, &mut a, tr("Custom widgets"), "");
+            if st.cfg.widgets.is_empty() {
+                ui.empty(a, g::BOLT, tr("No custom widgets yet"), tr("Add them in config.toml; see the example in settings"));
+            } else {
+                for cfg in &st.cfg.widgets {
+                    let r = a.cut_top(58.0).inset(0.0, 4.0);
+                    ui.card(r);
+                    let mut q = r.inset(14.0, 9.0);
+                    let reading = st.readings.iter().find(|x| x.name == cfg.name);
+                    let value = match reading {
+                        Some(x) if x.ok => format!("{}{}", x.value, if x.unit.is_empty() { String::new() } else { format!(" {}", x.unit) }),
+                        Some(_) => tr("No reading").to_string(),
+                        None => "…".to_string(),
+                    };
+                    let w = ui.p.measure(&value, 16.0, 600) + 8.0;
+                    ui.right(&value, q.cut_right(w), 16.0, 600, c.text);
+                    ui.text(&cfg.name, rect(q.x, q.y, q.w, 20.0), 13.5, 600, c.text);
+                    ui.text(&cfg.source, rect(q.x, q.y + 20.0, q.w, 16.0), 11.0, 400, c.faint);
+                    if !cfg.link.is_empty() {
+                        ui.spot(r, &cfg.name, 16.0, Act::Url(cfg.link.clone()));
+                    }
+                }
+            }
         }
         Island::Apps => {
             let rest = &st.tasks[ui.ctx.apps.min(st.tasks.len())..];

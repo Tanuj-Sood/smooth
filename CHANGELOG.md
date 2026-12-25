@@ -3,6 +3,54 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## Unreleased
+
+### New
+
+- Experiment, off by default (Settings, Bar, Animate from bar icons): windows minimise to and restore from their bar icon.
+
+- Optional synced lyrics in the pill and player, from LRCLIB. Off by default.
+- A Bluetooth device that has just connected shows in the pill with its battery.
+- Custom JSON metric widgets: up to twelve readings from files or HTTPS addresses, on their own island and panel.
+- A wireless mouse on a 2.4 GHz dongle shows its battery beside the laptop's in the status island. Logitech, Razer and the
+  Pulsar/ATK/Lamzu family of receivers are asked directly; nothing is shown when no mouse answers. There is a switch under
+  *Settings → Bar*.
+- Search understands `focus 25` and unit conversions such as `10 km to miles`.
+
+### Fixed
+
+- Disk, Memory and Processor stay together on the same side of the pill at every bar size. Switching Memory off and
+  on no longer exiles it to the far end of the bar, and a file that already has it there is gathered back.
+- Full-screen games get the keyboard entirely, whatever launcher they came from: native Alt+Tab, Win+R and Win+D in game.
+- Alt+Tab back into a minimised full-screen game keeps asking until it is in front, instead of giving up after one dropped request.
+- Win+D shows the desktop and brings the windows back while the taskbar is replaced.
+- Win+R opens the Run dialog of Windows again while the taskbar is replaced, and typing `run` in search offers it too.
+- New versions are only looked for when you click in Settings → About. Nothing is checked in the background and there is no
+  download or install button; a newer version is integrated by rebasing this fork.
+- Alt+Tab back into a fullscreen game that was minimised is retried until the game really has the keyboard, instead of
+  sometimes needing a second or third try after a resolution change.
+
+## 0.4.1
+
+### Fixed
+
+- Maximized windows end where the bar begins. The space for the bar was not kept before, so it covered their edge.
+- Pinned programs like Steam and Proton VPN have their icon back, and open with a click.
+- Icons of programs in the background stay in the list. Some of them, Proton VPN for one, were gone after a moment.
+- Windows of programs that run as administrator come back when you click them on the bar.
+- Pins keep the order they have on the Windows taskbar, also when some of the programs are open already.
+- Smooth no longer closes right after its start on some versions of Windows when there are a few notifications.
+- The bar no longer waits for the Windows taskbar to answer. That could make it hang, most of all on older versions of Windows 11.
+- Events that repeat every month show all their dates, and "the second Tuesday" or "the last working day" are understood.
+
+### Better
+
+- Win+B goes to the icons of programs in the background. The arrow keys move between them, and Shift+F10 or the menu key opens their
+  menu.
+
+Most of this comes from people who found the cause or sent the fix. Thank you @sakazux, @sh-ayu, @pyrosensei, @pabloescobar-reborn,
+@sivasaiboggu and @MortezaFp!
+
 ## 0.4.0
 
 ### New
@@ -54,3 +102,4 @@ The first version to download, and the first that can replace itself with the ne
 - Alt+Tab lays windows out wider than tall, so two or three of them are next to each other.
 - A bar that hides comes back faster, and spreads out from where the pointer is.
 - AI limits take less room: small rings on the bar, everything else after a click.
+

@@ -25,7 +25,13 @@ impl Drop for Handle {
 const LIMIT: usize = 8 << 20;
 
 pub fn get(url: &str) -> Result<String> {
-    fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
+    get_limited(url, LIMIT)
+}
+
+/// Like `get`, for small documents that must never grow resident memory:
+/// lyrics and custom-widget JSON.
+pub fn get_limited(url: &str, limit: usize) -> Result<String> {
+    fetch(url, limit.min(LIMIT), |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 /// The server has answered that there is no such thing.
 pub fn missing(e: &Error) -> bool {

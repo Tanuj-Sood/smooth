@@ -10,6 +10,7 @@ pub mod files;
 pub mod image;
 pub mod keys;
 pub mod media;
+pub mod mouse;
 pub mod net;
 pub mod notify;
 pub mod power;

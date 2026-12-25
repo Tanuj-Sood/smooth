@@ -2,7 +2,7 @@
 //! reads it later, so nothing is ever called back in the middle of something else.
 use smooth_platform::util::{hwnd, id};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -61,6 +61,9 @@ pub enum Call {
     Quit = 2,
 }
 
+/// A window and where its bar icon sits: left, top, right, bottom.
+type MinRect = (isize, (i16, i16, i16, i16));
+
 thread_local! {
     static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
     static TEXT_CURSOR: Cell<bool> = const { Cell::new(false) };
@@ -68,6 +71,25 @@ thread_local! {
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+    /// Experiment: where each window's bar icon sits, per monitor, for the
+    /// minimise animation. Empty while the experiment is off.
+    static MIN_RECTS: RefCell<HashMap<isize, Vec<MinRect>>> = RefCell::new(HashMap::new());
+}
+
+/// Replace one monitor's icon places (`window, left, top, right, bottom` in
+/// screen pixels). Called from layout; answering the shell hook then needs
+/// no allocation and no waiting.
+pub fn set_min_rects(monitor: isize, rects: Vec<MinRect>) {
+    MIN_RECTS.with_borrow_mut(|all| {
+        if rects.is_empty() {
+            all.remove(&monitor);
+        } else {
+            all.insert(monitor, rects);
+        }
+    });
+}
+fn min_rect(window: isize) -> Option<(i16, i16, i16, i16)> {
+    MIN_RECTS.with_borrow(|all| all.values().flatten().find(|(w, _)| *w == window).map(|(_, r)| *r))
 }
 
 pub const WAKE: u32 = WM_APP + 1;
@@ -197,7 +219,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Ending);
                 return LRESULT(1);
             }
-            WM_ENDSESSION if w.0 != 0 => smooth_platform::taskbar::restore(),
+            WM_ENDSESSION if w.0 != 0 => smooth_platform::taskbar::give_back(std::time::Duration::from_secs(2)),
             WM_GETOBJECT => {
                 if let Some(r) = crate::uia::answer(h, w, l) {
                     return r;
@@ -206,6 +228,22 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             // ABN_FULLSCREENAPP and friends: look at the windows again.
             STRIP => push(Ev::Shell(4, 0)),
+            // HSHELL_GETMINRECT: Windows asks where a minimising window
+            // should fly to, and the answer is due now, not later. The
+            // structure is a window handle and four i16 screen coordinates
+            // (the documented RECT of longs is not what arrives). Answer
+            // only for a window whose bar icon we know; anything else
+            // falls through and Windows animates as it always has.
+            _ if m == shell && shell != 0 && w.0 == 5 => {
+                if l.0 != 0 {
+                    let info = l.0 as *mut (isize, [i16; 4]);
+                    if let Some((left, top, right, bottom)) = min_rect((*info).0) {
+                        (*info).1 = [left, top, right, bottom];
+                        return LRESULT(1);
+                    }
+                }
+                push(Ev::Shell(5, 0));
+            }
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
             _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize { Call::Quit } else { Call::Show })),

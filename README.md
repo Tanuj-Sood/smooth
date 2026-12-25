@@ -13,7 +13,7 @@ written in Rust, drawn by the compositor that Windows itself uses. No browser en
 ## What it does
 
 **The bar** has one island per thing: apps, date and weather, memory, processor, disks, network, AI plan limits, GitHub
-activity, screen time, wallpaper. Drag islands and apps to reorder them. Icons grow under the pointer, windows show live
+activity, screen time, wallpaper, and custom JSON metric widgets. Drag islands and apps to reorder them. Icons grow under the pointer, windows show live
 previews that can be dragged to where the window should go, a program that wants you turns amber. It appears on every
 screen, at the bottom or at the top, and always in the middle, whatever is on it. It can hide by itself, always or only
 while a window reaches it: touch the edge of the screen and it comes out from under the pointer, spreading to both
@@ -24,7 +24,7 @@ light up from the point of the click, islands rise to meet the pointer. There is
 three speeds.
 
 **The pill** in the middle shows what matters now: the music with a live sound wave, a running timer, the next event, a
-notification, a volume change, a microphone or camera in use, a login code to copy. Click it and it becomes the home panel:
+notification, a volume change, a microphone or camera in use, a login code to copy, a Bluetooth device and its battery when it connects. Click it and it becomes the home panel:
 
 - player with seeking, timer and focus mode;
 - stash: the last things you copied, and files you dropped on the pill, ready to be dragged out again into any program;
@@ -39,7 +39,7 @@ closer look and draw on it. If you do nothing, it goes away by itself, and is in
 ![The clipboard list and a screenshot in the pill](docs/images/clipboard.jpg)
 
 **Start and search** open with the Windows key: apps, Steam games, settings, files, sums, a few words with a meaning
-of their own (`timer 10`, `yt lo-fi`, `gh rust`), and the web. A right click on an app pins it, runs it as administrator, shows where
+of their own (`timer 10`, `focus 25`, `10 km to miles`, `yt lo-fi`, `gh rust`), and the web. A right click on an app pins it, runs it as administrator, shows where
 its file is, or uninstalls it.
 
 **Alt+Tab** shows live windows. Type to filter, press a number to jump, Delete to close.
@@ -51,6 +51,23 @@ this pace. The numbers come from what other programs keep on your computer: [T3 
 
 **Agents.** If you let several of them work in T3 Code, the pill can tell you when one is done, has a question or needs your
 permission, and a click opens that thread. Off until you switch it on under *Notifications*.
+
+**Lyrics** are optional and off by default. Switch them on under *Settings → Home* and the pill and player show the synced line
+from [LRCLIB](https://lrclib.net) for the song that is playing. Only the title, artist and duration are sent, once per song.
+
+**Custom widgets** cover the long tail of account widgets without storing anyone's API keys in the shell. Add up to twelve
+entries to `config.toml`; each names a JSON file or HTTPS address and a dotted path into it. They are read only while the
+custom island is on the bar or its panel is open, at most every five minutes, and each answer is capped at a megabyte.
+
+```toml
+[[widgets]]
+name = "Sales today"
+source = "C:\\Users\\you\\sales.json" # or an https:// address
+path = "sales.today"
+unit = "USD"
+link = "https://example.com/dashboard"
+refresh_minutes = 15
+```
 
 **Quick settings** hold Wi-Fi, Bluetooth, sound output, a volume for every app, brightness (external monitors too), power
 mode, colour picker, night light, and the icons other programs keep in the notification area.
@@ -64,7 +81,8 @@ and values for screen readers, and no movement when Windows is told to show no a
 |---|---|
 | <kbd>Win</kbd> | Start and search |
 | <kbd>Win</kbd>+<kbd>1</kbd>…<kbd>9</kbd> | that app on the bar; with <kbd>Shift</kbd> a new window |
-| <kbd>Win</kbd>+<kbd>A</kbd>, <kbd>Win</kbd>+<kbd>B</kbd> | quick settings, notification-area icons |
+| <kbd>Win</kbd>+<kbd>A</kbd> | quick settings |
+| <kbd>Win</kbd>+<kbd>B</kbd> | focus the first notification-area icon in quick settings. Use the arrows to choose one and <kbd>Shift</kbd>+<kbd>F10</kbd> or the Menu key to open its menu |
 | <kbd>Win</kbd>+<kbd>V</kbd> | what you copied; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> copies it without pasting, <kbd>Ctrl</kbd>+<kbd>P</kbd> keeps it, <kbd>Ctrl</kbd>+<kbd>Tab</kbd> shows only pictures, texts or files |
 | <kbd>Alt</kbd>+<kbd>Tab</kbd> | windows |
 | middle click on an app | new window |
@@ -72,6 +90,8 @@ and values for screen readers, and no movement when Windows is told to show no a
 | right click | menu; <kbd>Shift</kbd>+right click on a notification-area icon ends its program |
 
 Each of these can be handed back to Windows in the settings.
+
+To show the bar on the main monitor alone, turn off *Settings → Bar → On every screen*.
 
 ## Your taskbar always comes back
 
@@ -101,9 +121,9 @@ Visual Studio C++ build tools, and run `cargo build --release`; the program is t
 
 Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
 
-**Updates** come from inside. When there is a new version, the pill says so; a click shows what is new, and *Update now* brings
-it. Smooth is back within a second or two, with a running timer still running. If the new version does not start, the old one takes its place
-again. Nothing is installed without that click, and *Settings → About* has a switch to stop looking.
+**Updates** are manual in this fork. Nothing is looked for in the background and there is no download or install button:
+*Settings → About* only reports, when clicked, whether a newer version exists. A newer version is integrated by rebasing
+this fork onto it, keeping the custom features.
 
 ## What it costs
 
@@ -134,6 +154,8 @@ else talks to the network only once you switch it on:
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |
 | AI plan limits | the `https://` addresses you add, if any |
+| Lyrics | song title, artist and duration, to LRCLIB, only if switched on |
+| Custom widgets | the JSON files or `https://` addresses you add, if any |
 
 Login codes are found by looking at notifications on your computer, and stay there. The clipboard list, pictures included, is
 a folder on your computer and nothing else. It can be switched off, and leaves out what password managers mark as private. AI plan limits come from files T3 Code and Codex keep on your computer and from the
