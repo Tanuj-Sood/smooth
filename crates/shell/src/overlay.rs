@@ -299,6 +299,30 @@ impl Overlay {
                 p.1.x = x - p.1.w / 2.0;
             }
         }
+        // Experiment: tell the shell hook where each app icon rests, so a
+        // minimising window can fly to it. Only while the bar is showing
+        // on this screen; otherwise the registry for it is emptied and
+        // Windows animates as it always has.
+        if st.cfg.bar.animate_from_icons && self.side.shows(Island::Apps) && !self.kept_off {
+            let rects = places
+                .iter()
+                .find(|p| p.0 == Island::Apps)
+                .map(|(_, r)| {
+                    st.tasks[..st.tasks.len().min(self.ctx.apps)]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| {
+                            let rect = smooth_core::genie::icon_rect(r.x, r.y, i, smooth_core::genie::Screen { x: self.m.x, y: self.m.y, w: self.m.w, h: self.m.h, scale: self.scale })?;
+                            Some(t.windows.iter().map(move |w| (*w, rect)))
+                        })
+                        .flatten()
+                        .collect()
+                })
+                .unwrap_or_default();
+            win::set_min_rects(self.m.id, rects);
+        } else {
+            win::set_min_rects(self.m.id, Vec::new());
+        }
         let bottom = st.cfg.bar.edge == Edge::Bottom;
         let edge = if bottom { (0.5, 1.0) } else { (0.5, 0.0) };
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
