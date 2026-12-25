@@ -7,6 +7,8 @@ those who use Smooth: what they will notice, in plain words.
 
 ### New
 
+- Experiment, off by default (Settings, Bar, Animate from bar icons): windows minimise to and restore from their bar icon.
+
 - Optional synced lyrics in the pill and player, from LRCLIB. Off by default.
 - A Bluetooth device that has just connected shows in the pill with its battery.
 - Custom JSON metric widgets: up to twelve readings from files or HTTPS addresses, on their own island and panel.

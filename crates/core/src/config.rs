@@ -174,6 +174,9 @@ pub struct Bar {
     /// A wireless mouse's battery beside the laptop's, asked of its
     /// dongle every few minutes. Nothing is shown when no mouse answers.
     pub mouse_battery: bool,
+    /// Experiment: answer HSHELL_GETMINRECT with the bar icon's place so
+    /// windows minimise to / restore from their icon. Off until proven.
+    pub animate_from_icons: bool,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
@@ -325,6 +328,7 @@ impl Default for Bar {
             magnify: true,
             labels: true,
             mouse_battery: true,
+            animate_from_icons: false,
             pins: None,
             hidden_apps: vec![],
             icons: BTreeMap::new(),

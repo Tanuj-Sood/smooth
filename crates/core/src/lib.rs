@@ -7,6 +7,7 @@ pub mod convert;
 pub mod date;
 pub mod edit;
 pub mod feeds;
+pub mod genie;
 pub mod i18n;
 pub mod ics;
 pub mod layout;
