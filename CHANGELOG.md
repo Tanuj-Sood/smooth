@@ -19,6 +19,9 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Full-screen games get the keyboard entirely, whatever launcher they came from: native Alt+Tab, Win+R and Win+D in game.
+- Alt+Tab back into a minimised full-screen game keeps asking until it is in front, instead of giving up after one dropped request.
+- Win+D shows the desktop and brings the windows back while the taskbar is replaced.
 - Win+R opens the Run dialog of Windows again while the taskbar is replaced, and typing `run` in search offers it too.
 - New versions are only looked for when you click in Settings → About. Nothing is checked in the background and there is no
   download or install button; a newer version is integrated by rebasing this fork.

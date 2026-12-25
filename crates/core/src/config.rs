@@ -142,6 +142,9 @@ pub struct General {
     /// Kept for old files. New versions are only looked for by hand, in Settings;
     /// this is always repaired to false so nothing is asked in the background.
     pub updates: bool,
+    /// Write step-aside/activation decisions to debug.log. Off by default;
+    /// only for diagnosing game/Alt+Tab trouble.
+    pub debug_log: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -229,6 +232,15 @@ pub struct Alerts {
     pub muted: Vec<String>,
 }
 
+/// Whether the shell must let go of the keyboard: any full-screen window in
+/// front counts, whatever program it is. (The old rule only recognised Steam
+/// paths and D3D-fullscreen reports, so an Epic game kept the hook and ate
+/// Win+R / Win+D / Alt+Tab.) A full-screen video steps aside too: native
+/// Windows keys there are the right behaviour anyway.
+pub fn step_aside_for_game(enabled: bool, front_fullscreen: bool, covered: bool, d3d_fullscreen: bool) -> bool {
+    enabled && (front_fullscreen || covered && d3d_fullscreen)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Games {
@@ -298,6 +310,7 @@ impl Default for General {
             week_starts_monday: true,
             welcomed: false,
             updates: false,
+            debug_log: false,
         }
     }
 }
@@ -478,6 +491,16 @@ mod tests {
             assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
         }
         assert_eq!(Config::parse("not toml ["), Config::default());
+    }
+    #[test]
+    fn any_fullscreen_window_gets_the_keyboard() {
+        // Epic/other-launcher game: full screen in front, no D3D report. Must step aside.
+        assert!(step_aside_for_game(true, true, true, false));
+        assert!(step_aside_for_game(true, false, true, true), "D3D fullscreen report");
+        assert!(!step_aside_for_game(true, false, false, false), "desktop");
+        assert!(!step_aside_for_game(true, false, false, true), "report alone, nothing covered");
+        assert!(!step_aside_for_game(false, true, true, true), "setting off");
+        assert!(!Config::default().general.debug_log);
     }
     #[test]
     fn updates_are_manual_only() {

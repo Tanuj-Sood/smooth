@@ -199,6 +199,7 @@ fn rows(l: &mut List, p: Page) {
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.toggle(tr("Debug log"), tr("Writes game and Alt+Tab decisions to debug.log, for diagnosing trouble"), cfg.general.debug_log, |c| c.general.debug_log ^= true);
         }
         Page::Look => {
             l.section(tr("Glass"));

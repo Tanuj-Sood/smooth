@@ -20,6 +20,8 @@ pub enum Key {
     Search,
     /// Win+R: the Run dialog of Windows.
     Run,
+    /// Win+D: show the desktop / bring the windows back.
+    Desktop,
     /// Win+V: what was copied.
     Clips,
     /// Alt+Tab pressed; true goes backwards.
@@ -203,6 +205,9 @@ impl Machine {
                     // Explorer answers Win+R itself, but with its taskbar hidden the dialog never
                     // appears, so this one is ours to answer. Win+Shift+R stays with Windows.
                     0x52 if !self.shift => Some(Key::Run),
+                    // Explorer answers Win+D itself, but with its taskbar hidden it does
+                    // nothing, so this one is ours too. Win+Shift+D stays with Windows.
+                    0x44 if !self.shift => Some(Key::Desktop),
                     _ => None,
                 };
                 if let Some(k) = k {
@@ -394,6 +399,18 @@ mod tests {
         ] {
             assert!(run(&mut Machine::default(), &on, keys).iter().all(|v| *v == Verdict::default()));
         }
+    }
+
+    #[test]
+    fn show_desktop() {
+        const D: u16 = 0x44;
+        let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (D, true), (D, true), (D, false), (LWIN, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Desktop) });
+        assert_eq!((v[2].key, v[2].swallow, v[3].swallow), (None, true, true));
+        assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None });
+        // Win+Shift+D stays with Windows.
+        let keys = [(LWIN, true), (VK_LSHIFT.0, true), (D, true), (D, false), (VK_LSHIFT.0, false), (LWIN, false)];
+        assert!(run(&mut Machine::default(), &ALL, &keys).iter().all(|v| *v == Verdict::default()));
     }
 
     #[test]

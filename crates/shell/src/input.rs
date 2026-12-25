@@ -964,6 +964,7 @@ impl App {
                 self.close(false);
                 util::run_dialog();
             }
+            Key::Desktop => self.show_desktop(),
             Key::Clips => toggle(self, What::Clips),
             Key::Quick => toggle(self, What::Quick(Quick::Main)),
             Key::Tray => {
