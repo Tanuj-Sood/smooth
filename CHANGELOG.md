@@ -19,6 +19,8 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Disk, Memory and Processor stay together on the same side of the pill at every bar size. Switching Memory off and
+  on no longer exiles it to the far end of the bar, and a file that already has it there is gathered back.
 - Full-screen games get the keyboard entirely, whatever launcher they came from: native Alt+Tab, Win+R and Win+D in game.
 - Alt+Tab back into a minimised full-screen game keeps asking until it is in front, instead of giving up after one dropped request.
 - Win+D shows the desktop and brings the windows back while the taskbar is replaced.
