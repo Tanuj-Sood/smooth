@@ -5,6 +5,7 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Time::*;
@@ -229,6 +230,36 @@ pub fn run(target: &str, args: &str, admin: bool) -> bool {
 /// Open a file with the program that changes such files.
 pub fn edit(path: &str) -> bool {
     unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
+}
+/// The Run dialog of Windows (Win+R), with its history. Explorer normally answers that key, but
+/// with its taskbar hidden the dialog never appears, so we ask shell32 for it ourselves:
+/// `RunFileDlg`, ordinal 61, called with its real arguments. (`rundll32 shell32.dll,#61` passes
+/// it different ones and is not reliable.) It runs a modal loop, so it gets a thread of its own,
+/// and only one at a time. False when shell32 cannot be asked.
+pub fn run_dialog() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if OPEN.swap(true, Relaxed) {
+        return true;
+    }
+    let spawned = std::thread::Builder::new().name("run-dialog".into()).spawn(move || {
+        type RunFileDlg = unsafe extern "system" fn(HWND, isize, *const u16, *const u16, *const u16, u32) -> isize;
+        unsafe {
+            if let Ok(shell32) = LoadLibraryExW(w!("shell32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+                if let Some(f) = GetProcAddress(shell32, PCSTR(61 as _)) {
+                    let f: RunFileDlg = std::mem::transmute(f);
+                    // No owner, icon, folder, title or prompt: the dialog as Windows shows it.
+                    f(HWND::default(), 0, std::ptr::null(), std::ptr::null(), std::ptr::null(), 0);
+                }
+            }
+        }
+        OPEN.store(false, Relaxed);
+    });
+    if spawned.is_err() {
+        OPEN.store(false, Relaxed);
+        return false;
+    }
+    true
 }
 /// Show a file selected in its folder.
 pub fn reveal(path: &str) {

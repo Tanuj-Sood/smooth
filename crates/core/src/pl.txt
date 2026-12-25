@@ -491,3 +491,6 @@ No reading = Brak odczytu
 Add [[widgets]] entries to config.toml: name, source (JSON file or https address), path, unit and link. At most twelve, refreshed at most every five minutes. = Dodaj wpisy [[widgets]] w config.toml: name, source (plik JSON lub adres https), path, unit i link. Najwyżej dwanaście, odświeżane najczęstszej co pięć minut.
 Mouse battery = Bateria myszy
 A wireless mouse's charge beside the laptop's, asked of its dongle every few minutes = Poziom baterii myszy bezprzewodowej obok baterii laptopa, odczytywany z odbiornika co kilka minut
+Run = Uruchom
+New versions are only looked for when you click above. Nothing is downloaded or installed from here. = Nowe wersje są sprawdzane tylko po kliknięciu powyżej. Nic nie jest stąd pobierane ani instalowane.
+GitHub is asked for new versions only when you click to look in About. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser. = GitHub jest pytany o nowe wersje tylko po kliknięciu w sekcji Informacje. Reszta tylko, gdy ją włączysz: pogoda (Open-Meteo), kalendarze spod dodanych adresów, publiczna aktywność z GitHuba. Szukanie w internecie otwiera Twoją przeglądarkę.

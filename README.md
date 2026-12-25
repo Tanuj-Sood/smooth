@@ -121,9 +121,9 @@ Visual Studio C++ build tools, and run `cargo build --release`; the program is t
 
 Needs Windows 11 on x64. So far it has run on one build of Windows, 26300.
 
-**Updates** come from inside. When there is a new version, the pill says so; a click shows what is new, and *Update now* brings
-it. Smooth is back within a second or two, with a running timer still running. If the new version does not start, the old one takes its place
-again. Nothing is installed without that click, and *Settings → About* has a switch to stop looking.
+**Updates** are manual in this fork. Nothing is looked for in the background and there is no download or install button:
+*Settings → About* only reports, when clicked, whether a newer version exists. A newer version is integrated by rebasing
+this fork onto it, keeping the custom features.
 
 ## What it costs
 

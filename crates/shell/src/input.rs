@@ -960,6 +960,10 @@ impl App {
                 }
             }
             Key::Search => toggle(self, What::Start),
+            Key::Run => {
+                self.close(false);
+                util::run_dialog();
+            }
             Key::Clips => toggle(self, What::Clips),
             Key::Quick => toggle(self, What::Quick(Quick::Main)),
             Key::Tray => {

@@ -216,8 +216,9 @@ pub enum Act {
     ClaudeSetup,
     /// Ask for a new version now.
     LookForUpdate,
-    Update,
     ColorPicker,
+    /// The Run dialog of Windows.
+    RunDialog,
     Quit,
     RestartExplorer,
 }
@@ -285,9 +286,6 @@ pub enum Stage {
     #[default]
     Rest,
     Looking,
-    Fetching(f32),
-    /// In place; this copy is about to end.
-    Ready,
     Failed(String),
 }
 impl Update {
@@ -296,7 +294,7 @@ impl Update {
         self.release.as_ref().filter(|r| r.version > Version::own())
     }
     pub fn busy(&self) -> bool {
-        matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
+        self.stage == Stage::Looking
     }
 }
 

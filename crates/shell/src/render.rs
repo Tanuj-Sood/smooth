@@ -104,7 +104,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "update" | "updating" | "updated" | "stuck" => {
             st.update = new_version(name != "updated");
             match name {
-                "updating" => st.update.stage = Stage::Fetching(0.46),
+                "updating" => st.update.stage = Stage::Looking,
                 "stuck" => st.update.stage = Stage::Failed(tr("What arrived is not what was published").into()),
                 _ => {}
             }
@@ -324,7 +324,7 @@ fn new_version(newer: bool) -> Update {
     let item = |t: &str| Note::Item(t.into());
     let notes = vec![
         Note::Head("New".into()),
-        item("Smooth updates itself: the pill tells when there is a new version, one click brings it."),
+        item("New versions are only looked for when you click in Settings; nothing installs itself."),
         item("Windows can be moved to another screen by dragging their preview."),
         Note::Head("Better".into()),
         item("Alt+Tab lays windows out wider than tall."),

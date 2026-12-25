@@ -139,7 +139,8 @@ pub struct General {
     pub clock: Clock,
     pub week_starts_monday: bool,
     pub welcomed: bool,
-    /// Ask GitHub for new versions.
+    /// Kept for old files. New versions are only looked for by hand, in Settings;
+    /// this is always repaired to false so nothing is asked in the background.
     pub updates: bool,
 }
 
@@ -293,7 +294,7 @@ impl Default for General {
             clock: Clock::Auto,
             week_starts_monday: true,
             welcomed: false,
-            updates: true,
+            updates: false,
         }
     }
 }
@@ -424,6 +425,8 @@ impl Config {
         if !self.look.accent.is_empty() && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
+        // Updates are manual-only: an old `updates = true` must not restart background checks.
+        self.general.updates = false;
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
         // Bounded on purpose: at most a dozen tiny readings, refreshed rarely.
@@ -471,6 +474,11 @@ mod tests {
             assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
         }
         assert_eq!(Config::parse("not toml ["), Config::default());
+    }
+    #[test]
+    fn updates_are_manual_only() {
+        assert!(!Config::default().general.updates);
+        assert!(!Config::parse("[general]\nupdates = true\n").general.updates, "an old file cannot turn background checks back on");
     }
     #[test]
     fn limits_count_down_unless_told_otherwise() {

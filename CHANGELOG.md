@@ -15,6 +15,14 @@ those who use Smooth: what they will notice, in plain words.
   *Settings → Bar*.
 - Search understands `focus 25` and unit conversions such as `10 km to miles`.
 
+### Fixed
+
+- Win+R opens the Run dialog of Windows again while the taskbar is replaced, and typing `run` in search offers it too.
+- New versions are only looked for when you click in Settings → About. Nothing is checked in the background and there is no
+  download or install button; a newer version is integrated by rebasing this fork.
+- Alt+Tab back into a fullscreen game that was minimised is retried until the game really has the keyboard, instead of
+  sometimes needing a second or third try after a resolution change.
+
 ## 0.4.1
 
 ### Fixed

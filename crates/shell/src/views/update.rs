@@ -1,4 +1,4 @@
-//! A new version: what is new in it, and the button that brings it.
+//! A new version: what is new in it. Report only; nothing is downloaded or installed from here.
 use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
@@ -87,32 +87,14 @@ pub fn draw(ui: &mut Ui) {
             ui.button(foot.cut_left(w), None, label, Kind::Quiet, Act::Url(r.page.clone()));
         }
     }
-    let part = match u.stage {
-        Stage::Fetching(v) => Some((v, tr("Fetching the new version"))),
-        Stage::Ready => Some((1.0, tr("Starting it"))),
-        _ => None,
-    };
-    if let Some((v, label)) = part {
-        // The button has become as wide as the work is long, and fills up.
-        let r = foot;
-        let done = r.w * v;
-        for (x, w, back, ink) in [(done, r.w - done, c.track, c.text), (0.0, done, c.accent, c.on_accent)] {
-            ui.p.clip(rect(r.x + x, r.y, w, r.h));
-            ui.p.fill(r, 14.0, back);
-            ui.center(label, r, 13.0, 600, ink);
-            ui.p.unclip();
-        }
-        ui.spot(r, label, 14.0, Act::None).glow = None;
-        return;
-    }
     let mut last = |label: &str, kind, act| {
         let w = (ui.p.measure(label, 13.0, 600) + 36.0).max(92.0);
         ui.button(foot.cut_right(w), None, label, kind, act);
         foot.cut_right(6.0);
     };
     if newer {
-        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update now") }, Kind::Primary, Act::Update);
-        last(tr("Later"), Kind::Quiet, Act::Close);
+        // Report only: no download or install button in this build.
+        last(tr("Close"), Kind::Primary, Act::Close);
     } else {
         last(tr("Close"), Kind::Normal, Act::Close);
     }
