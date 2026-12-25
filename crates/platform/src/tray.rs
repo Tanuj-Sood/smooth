@@ -113,7 +113,11 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             });
             let before = list[i].clone();
             let o = &mut list[i];
-            (o.hwnd, o.uid) = (r.hwnd, r.uid);
+            // A program that names its icon by GUID may leave its window out of later requests.
+            // Keep the one we know, or the icon is taken for dead and removed.
+            if r.hwnd != 0 {
+                (o.hwnd, o.uid) = (r.hwnd, r.uid);
+            }
             if r.flags & NIF_MESSAGE.0 != 0 {
                 o.callback = r.callback;
             }
@@ -349,6 +353,24 @@ mod tests {
         assert_eq!(go(&mut l, wire(MODIFY, 7, 4, "Zażółć")), Some(false), "same tip, nothing to redraw");
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
+    }
+    /// As Proton VPN does it: the window comes with the icon and is left out afterwards.
+    #[test]
+    fn an_icon_named_by_guid_keeps_its_window() {
+        let named = |what: u32, window: u32, state: u32| {
+            let mut b = wire(what, 0, NIF_GUID.0 | NIF_STATE.0, "");
+            let mut put = |at: usize, v: u32| b[8 + at..][..4].copy_from_slice(&v.to_le_bytes());
+            put(4, window);
+            put(280, state);
+            put(284, NIS_HIDDEN.0);
+            put(936, 0x5048_7227);
+            b
+        };
+        let mut l = vec![];
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
+        assert_eq!(go(&mut l, named(ADD, 67296, NIS_HIDDEN.0)), Some(true));
+        assert_eq!(go(&mut l, named(MODIFY, 0, 0)), Some(true), "it comes out of hiding");
+        assert_eq!((l.len(), l[0].hwnd, l[0].hidden), (1, 67296, false));
     }
     #[test]
     fn rubbish_is_refused() {

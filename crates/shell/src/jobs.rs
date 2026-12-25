@@ -45,7 +45,10 @@ pub enum Msg {
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
-    Pins(Vec<String>),
+    /// Installed apps changed on this computer.
+    AppsChanged,
+    /// What is pinned to the Windows taskbar.
+    Pins(Vec<smooth_core::tasks::Shortcut>),
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
@@ -137,6 +140,7 @@ pub fn clips(link: &Link) -> Sender<()> {
     let (tx, rx) = channel::<()>();
     let link = link.clone();
     thread("clipboard", move || {
+        let mut sequence = 0;
         while rx.recv().is_ok() {
             // Of several in a row only the last is still there.
             while rx.try_recv().is_ok() {}
@@ -147,7 +151,7 @@ pub fn clips(link: &Link) -> Sender<()> {
             // Asked first: the program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
             let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read(0).and_then(|c| match c {
+            let c = os::clipboard::read_changed(0, &mut sequence).and_then(|c| match c {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
                 os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
@@ -211,9 +215,12 @@ pub fn stats(link: &Link) -> Sender<Option<bool>> {
     tx
 }
 
+static APPS: AtomicU64 = AtomicU64::new(0);
 pub fn apps(link: &Link) {
     let link = link.clone();
+    let turn = APPS.fetch_add(1, SeqCst) + 1;
     thread("apps", move || {
+        // Quick to read, so the bar does not wait for the list of apps to have its pins.
         link.send(Msg::Pins(os::apps::taskbar_pins()));
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
@@ -223,7 +230,10 @@ pub fn apps(link: &Link) {
             }
         }
         v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
-        link.send(Msg::Apps(v));
+        // A newer scan has started in the meantime.
+        if APPS.load(SeqCst) == turn {
+            link.send(Msg::Apps(v));
+        }
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the

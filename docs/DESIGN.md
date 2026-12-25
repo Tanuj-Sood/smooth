@@ -153,7 +153,12 @@ goes, and a screenshot that nobody took flies back into the pill.
 3. If both die, the next start (or `smooth --restore`) finds the file.
 4. If Explorer restarts, it broadcasts `TaskbarCreated`. The new taskbar is hidden again.
 
+Whoever asks Explorer for something waits for its answer. That is what the thread `taskbar` is for: the interface only ever leaves a
+request there and goes on, even if Explorer never answers. On the way out it waits two seconds, and leaves the rest to the guard.
+
 The bar reserves its strip as an ordinary app bar, so maximised windows end above it. A bar that hides by itself reserves nothing.
+A second copy of the program (`--strip`, gone at once) says where the strip is: Windows hands the rectangle over in shared memory, but only
+between two processes, and the first `Shell_TrayWnd` it finds is our own.
 
 ## Hiding
 

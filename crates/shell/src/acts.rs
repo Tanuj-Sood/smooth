@@ -316,9 +316,9 @@ impl App {
                     self.tray_click = Some((i, Instant::now()));
                     self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
                 }
-                self.tray_icon(i, if again { tray::Click::Double } else { tray::Click::Left });
+                self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
             }
-            Act::TrayMenu(i) => self.tray_icon(i, tray::Click::Right),
+            Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
 
             Act::Wallpaper(p) => util::thread("set wallpaper", move || {
                 wallpaper::set(&p);
@@ -455,9 +455,11 @@ impl App {
         }
         self.dirty |= topic::NOTES;
     }
-    fn tray_icon(&mut self, i: usize, c: tray::Click) {
-        if let Some(t) = self.st.tray.get(i) {
-            let (x, y) = util::cursor();
+    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
+        // Keyboard users can have their pointer on an entirely different monitor.
+        if let (Some(t), Some(screen)) = (self.st.tray.get(i), self.screen(at.monitor)) {
+            let x = screen.m.x + (at.x * screen.scale).round() as i32;
+            let y = screen.m.y + (at.y * screen.scale).round() as i32;
             tray::click(t, c, x, y);
         }
     }
@@ -582,16 +584,16 @@ impl App {
 
     /// The colour under the pointer, and the click that takes it.
     pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
-        self.shown.tip = None;
+        self.shown.picker = None;
         self.dirty |= topic::VIEW;
-        let Some((c, _, _, taken)) = p else { return };
+        let Some((c, x, y, taken)) = p else { return };
         let hex = c.hex();
         if taken {
             self.copy(&hex);
             self.keep(StashKind::Text(hex.clone()));
             self.say(tr("Copied"), &hex);
         } else {
-            self.cursor_tip(hex);
+            self.cursor_tip(hex, x, y);
         }
     }
 

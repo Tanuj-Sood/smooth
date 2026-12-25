@@ -15,7 +15,18 @@ fn tray(st: &State) -> Vec<usize> {
     st.tray.iter().enumerate().filter(|(_, i)| !i.hidden && !i.of_windows() && i.image.is_some()).map(|(i, _)| i).collect()
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
-    st.screens.iter().find(|s| s.monitor == ctx.monitor).or(st.screens.first())
+    st.screens.iter().find(|s| s.monitor == ctx.monitor)
+}
+
+#[test]
+fn brightness_never_controls_a_different_screen() {
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false };
+    let mut st = State::new(Default::default(), look);
+    let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    st.screens.push(smooth_platform::power::Screen { monitor: 2, level: 0.5 });
+    assert!(brightness(&st, ctx).is_none());
+    st.screens.push(smooth_platform::power::Screen { monitor: 1, level: 0.3 });
+    assert_eq!(brightness(&st, ctx).unwrap().level, 0.3);
 }
 
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
@@ -54,7 +65,7 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(Quick::Main)));
     h.cut_left(8.0);
     if let Some((on, act)) = switch {
-        ui.toggle(h.cut_right(46.0), on, title, act);
+        ui.toggle(h.cut_right(46.0), 0.0, 12.0, on, title, act);
     }
     ui.text(title, h, 15.0, 600, ui.c.text);
 }

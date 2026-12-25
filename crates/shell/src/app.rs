@@ -61,6 +61,7 @@ pub enum Tick {
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
+    Apps,
     Files,
     Towns,
     Rescan,
@@ -163,7 +164,10 @@ pub struct App {
     /// Parts of a wheel step not used yet.
     pub turned: i32,
     pub grab: crate::input::Grab,
+    pub focus_tray: bool,
     pub focus: Option<(isize, Slot, Place)>,
+    /// What the place with the focus is called.
+    pub focus_name: String,
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
@@ -191,8 +195,7 @@ pub struct App {
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
-    /// When the last screenshot was offered.
-    pub shot_at: Option<Instant>,
+    pub shots: smooth_core::stash::ShotOffers,
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
@@ -200,8 +203,12 @@ pub struct App {
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
+    /// How long to wait before each further look at them, the next one last.
+    apps_again: Vec<u64>,
     /// About updates, from one run to the next.
     memory: Memory,
+    /// The pins the order of the apps was made for.
+    pins_were: Vec<String>,
     quit: bool,
 }
 
@@ -261,7 +268,9 @@ impl App {
             last: (0, 0),
             turned: 0,
             grab: crate::input::Grab::None,
+            focus_tray: false,
             focus: None,
+            focus_name: String::new(),
             soft: false,
             before: 0,
             passing: None,
@@ -280,12 +289,14 @@ impl App {
             switch_all: vec![],
             pasting: None,
             flight: None,
-            shot_at: None,
+            shots: Default::default(),
             sketch: None,
             taking: None,
             reveal: false,
             apps_at: None,
+            apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
+            pins_were: vec![],
             quit: false,
         };
         a.tidy();
@@ -296,6 +307,7 @@ impl App {
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
+        os::apps::watch(a.link.post(|()| Msg::AppsChanged));
         a.refresh_apps();
         a.wallpaper();
         a.power();
@@ -554,13 +566,20 @@ impl App {
                 }
             }
             Tick::Reveal => {
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.depth(s).is_some_and(|d| d <= 3)) {
+                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
                     self.look_around();
                 }
             }
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
+            Tick::Apps => {
+                self.apps_at = None;
+                self.refresh_apps();
+                if let Some(ms) = self.apps_again.pop() {
+                    self.after(Tick::Apps, ms);
+                }
+            }
             Tick::Files => {
                 let q = self.st.draft(Field::Search).trim().to_string();
                 if self.st.cfg.search.files && q.chars().count() >= 2 {
@@ -949,12 +968,30 @@ impl App {
                 self.dirty |= topic::ICONS;
             }
             Msg::Apps(v) => {
+                if st.apps == v {
+                    return;
+                }
+                let gone: Vec<String> = st.apps.iter().map(|a| a.id.clone()).filter(|id| !v.iter().any(|a| a.id == *id)).collect();
+                if !gone.is_empty() {
+                    let mut icons = st.icons.borrow_mut();
+                    for id in &gone {
+                        icons.remove(id);
+                    }
+                    self.dirty |= topic::ICONS;
+                }
                 st.apps = v;
+                self.mend_pins();
                 self.windows();
+                self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH;
+            }
+            Msg::AppsChanged => {
+                self.apps_changed(1200);
             }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
+                st.apps.retain(|a| a.id != id);
+                st.icons.borrow_mut().remove(&id);
                 let start = st.cfg.bar.start_pins.clone().filter(|v| v.contains(&id));
                 let bar = Some(st.pins().to_vec()).filter(|v| v.contains(&id));
                 if start.is_some() || bar.is_some() {
@@ -965,14 +1002,17 @@ impl App {
                         c.bar.pins = bar.or(c.bar.pins.take());
                     });
                 }
-                self.apps_at = None;
-                self.refresh_apps();
-                // Its shortcut may go a moment later, so Start has another look when it opens.
-                self.apps_at = None;
+                self.windows();
+                self.refresh_search();
+                self.dirty |= topic::APPS | topic::SEARCH | topic::ICONS;
+                // Its shortcut may go a moment later, so rescan once it has settled.
+                self.apps_changed(2000);
                 self.say(&tr("{} is uninstalled").replace("{}", &name), "");
             }
             Msg::Pins(v) => {
-                st.taskbar_pins = v;
+                st.taskbar_pins = v.iter().map(|p| p.id.clone()).collect();
+                st.shortcuts = v;
+                self.mend_pins();
                 self.windows();
             }
             Msg::Name(exe, name) => {
@@ -1167,7 +1207,7 @@ impl App {
                 // Nothing to show, so nobody should have to do without the real one.
                 keys::stop();
                 tray::stop();
-                taskbar::restore();
+                taskbar::give_back(Duration::ZERO);
             }
         }
         self.wallpaper();
@@ -1190,13 +1230,14 @@ impl App {
             keys::stop();
         }
         if on && g.replace_taskbar {
-            if taskbar::hide().is_ok() {
-                self.after(Tick::Cover, 500);
-            }
+            taskbar::hide();
+            self.after(Tick::Cover, 500);
+            // Better before there is a tray host of ours in between, but not at any price.
+            taskbar::finish(Duration::from_millis(300));
             tray::start(self.link.post(Msg::Tray));
         } else if on {
             tray::stop();
-            taskbar::restore();
+            taskbar::give_back(Duration::ZERO);
             self.st.tray.clear();
         }
         self.reserve();
@@ -1217,6 +1258,34 @@ impl App {
             jobs::apps(&self.link);
         }
     }
+    /// Look at the apps again in `ms`, and twice more: Windows takes some seconds to put a new shortcut into its own
+    /// list, or to drop one, and does not say when it has.
+    fn apps_changed(&mut self, ms: u64) {
+        self.apps_at = None;
+        self.apps_again = vec![10_000, 4000];
+        self.later(Tick::Apps, ms);
+    }
+    fn refresh_search(&mut self) {
+        if self.panel() != Some(&What::Start) {
+            return;
+        }
+        let q = self.st.draft(Field::Search).to_string();
+        if q.trim().is_empty() {
+            return;
+        }
+        self.st.results = crate::search::refresh(&self.st, &q, &self.st.results);
+        self.st.selected = self.st.selected.min(self.st.results.len().saturating_sub(1));
+    }
+
+    /// Exchange pins that cannot be started for the apps they stand for.
+    fn mend_pins(&mut self) {
+        let st = &mut self.st;
+        let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
+        let mend = |v: &[String]| smooth_core::tasks::mend(v, &st.shortcuts, &apps);
+        let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
+        st.taskbar_pins = mend(&st.taskbar_pins);
+        self.set(|c| (c.bar.pins, c.bar.start_pins) = (bar, start));
+    }
 
     /// Read the list of windows and match them with apps.
     pub fn windows(&mut self) {
@@ -1225,7 +1294,9 @@ impl App {
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mut owner = HashMap::new();
         for w in &list {
-            let id = smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone()).unwrap_or_else(|| {
+            let own = smooth_core::tasks::own_shortcut(&w.aumid, &st.shortcuts, &apps).map(str::to_string);
+            let app = || smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone());
+            let id = own.or_else(app).unwrap_or_else(|| {
                 // A pinned program that is not in the app list goes by its path.
                 if !w.exe.is_empty() {
                     w.exe.clone()
@@ -1237,6 +1308,12 @@ impl App {
         }
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
         let pins = st.pins().to_vec();
+        if st.cfg.bar.pins.is_none() && self.pins_were != pins {
+            // The taskbar's pins arrive after the first look at the windows, and again with better ids. An arrangement
+            // of one's own is in the settings.
+            smooth_core::tasks::pins_first(&mut st.order, &pins);
+            self.pins_were.clone_from(&pins);
+        }
         let tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
         for id in owner.values() {
             if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
@@ -1329,7 +1406,7 @@ impl App {
                 away,
                 revealed: self.revealed == Some(id),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo,
+                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(full),
             });
             if s.side != side {
@@ -1368,6 +1445,9 @@ impl App {
     fn along(&self, s: &Overlay) -> Option<f32> {
         let (x, y) = self.pointer();
         (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
+    }
+    pub fn at_edge(&self, s: &Overlay) -> bool {
+        self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
     }
     fn near(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
@@ -1417,7 +1497,8 @@ impl App {
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         self.close_menu();
         self.cancel(Tick::Unhover);
-        let monitor = monitor.unwrap_or_else(|| match &self.shown.panel {
+        // A screen that has just lost its bar cannot show anything.
+        let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
             Some(p) => p.monitor,
             None => self.here(),
         });
@@ -1831,6 +1912,9 @@ impl App {
             self.take_over();
             self.look_around();
         }
+        if !now.alerts.shots || !now.feeds.clipboard {
+            self.drop_shot();
+        }
         if was.weather.town != now.weather.town {
             self.st.weather = None;
             self.st.towns.clear();
@@ -1924,7 +2008,7 @@ impl App {
         tray::stop();
         self.screens.clear();
         if !self.run.trial {
-            taskbar::restore();
+            taskbar::give_back(Duration::from_secs(2));
         }
     }
 

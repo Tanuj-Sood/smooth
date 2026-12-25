@@ -81,7 +81,8 @@ and values for screen readers, and no movement when Windows is told to show no a
 |---|---|
 | <kbd>Win</kbd> | Start and search |
 | <kbd>Win</kbd>+<kbd>1</kbd>…<kbd>9</kbd> | that app on the bar; with <kbd>Shift</kbd> a new window |
-| <kbd>Win</kbd>+<kbd>A</kbd>, <kbd>Win</kbd>+<kbd>B</kbd> | quick settings, notification-area icons |
+| <kbd>Win</kbd>+<kbd>A</kbd> | quick settings |
+| <kbd>Win</kbd>+<kbd>B</kbd> | focus the first notification-area icon in quick settings. Use the arrows to choose one and <kbd>Shift</kbd>+<kbd>F10</kbd> or the Menu key to open its menu |
 | <kbd>Win</kbd>+<kbd>V</kbd> | what you copied; <kbd>Ctrl</kbd>+<kbd>Enter</kbd> copies it without pasting, <kbd>Ctrl</kbd>+<kbd>P</kbd> keeps it, <kbd>Ctrl</kbd>+<kbd>Tab</kbd> shows only pictures, texts or files |
 | <kbd>Alt</kbd>+<kbd>Tab</kbd> | windows |
 | middle click on an app | new window |
@@ -89,6 +90,8 @@ and values for screen readers, and no movement when Windows is told to show no a
 | right click | menu; <kbd>Shift</kbd>+right click on a notification-area icon ends its program |
 
 Each of these can be handed back to Windows in the settings.
+
+To show the bar on the main monitor alone, turn off *Settings → Bar → On every screen*.
 
 ## Your taskbar always comes back
 

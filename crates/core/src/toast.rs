@@ -1,4 +1,44 @@
-//! What Windows does not tell about a notification, taken from its original text (XML).
+//! What a notification says and shows, taken from its original text (XML).
+
+/// The words in it, one entry for each piece of text that is not empty.
+pub fn lines(xml: &str) -> Vec<String> {
+    let mut out = vec![];
+    // Buttons and fields come after the visible part.
+    let mut rest = &xml[..xml.find("</visual").unwrap_or(xml.len())];
+    while let Some(i) = rest.find("<text") {
+        rest = &rest[i + 5..];
+        let Some(end) = end_of_tag(rest) else { break };
+        let (tag, after) = (&rest[..end], &rest[end + 1..]);
+        rest = after;
+        if tag.ends_with('/') || !tag.is_empty() && !tag.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(n) = after.find("</text") else { break };
+        let words = match after[..n].trim().strip_prefix("<![CDATA[").and_then(|t| t.strip_suffix("]]>")) {
+            Some(t) => t.trim().to_string(),
+            None => plain(&after[..n]).trim().to_string(),
+        };
+        rest = &after[n..];
+        if !words.is_empty() {
+            // However a file ends its lines, XML has only one way.
+            out.push(words.replace("\r\n", "\n"));
+        }
+    }
+    out
+}
+/// A `>` inside of quotes does not end a tag.
+fn end_of_tag(s: &str) -> Option<usize> {
+    let mut quote = None;
+    s.char_indices().find_map(|(i, c)| {
+        match (quote, c) {
+            (None, '>') => return Some(i),
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), _) if q == c => quote = None,
+            _ => {}
+        }
+        None
+    })
+}
 
 /// A picture shown beside the words, usually whoever wrote them.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +76,25 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     }
 }
 fn plain(s: &str) -> String {
-    [("&quot;", "\""), ("&apos;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")].iter().fold(s.to_string(), |s, (a, b)| s.replace(a, b))
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.find(';').unwrap_or(0);
+        let c = match rest.get(1..end).unwrap_or("") {
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            n => n.strip_prefix('#').and_then(|n| n.strip_prefix(['x', 'X']).map_or_else(|| n.parse().ok(), |h| u32::from_str_radix(h, 16).ok())).and_then(char::from_u32),
+        };
+        // Whatever it is instead stays as it is.
+        out.push(c.unwrap_or('&'));
+        rest = &rest[if c.is_some() { end + 1 } else { 1 }..];
+    }
+    out + rest
 }
 /// `C:\…` or `file:///C:/…`. Whatever would have to be fetched is left alone.
 fn file(src: &str) -> Option<String> {
@@ -70,6 +128,17 @@ fn decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_the_words() {
+        let xml = &r#"<toast launch="a>b"><visual><binding template="ToastGeneric"><text hint-maxLines="1"> Ola &amp; Jan </text><text/><text></text>
+            <image src="x"/><group><subgroup><text id='2' lang="a>b">1 &lt; 2 &#380;&#x142;&nbsp;</text></subgroup></group><text><![CDATA[a & b]]></text><text>c{end}d</text></binding></visual>
+            <actions><input id="r" type="text"/><action content="x"/><text>no</text></actions></toast>"#
+            .replace("{end}", "\r\n");
+        assert_eq!(lines(xml), ["Ola & Jan", "1 < 2 żł&nbsp;", "a & b", "c\nd"]);
+        for x in ["", "<text", "<text>", "<text>ą", "<texts>a</texts>", "<text a=\"", "<toast><visual/></toast>", "&", "<text>&</text"] {
+            assert!(lines(x).iter().all(|l| l == "&"), "{x}");
+        }
+    }
     #[test]
     fn finds_who_wrote() {
         let f = |p: &str, round| Some(Face { path: p.into(), round });

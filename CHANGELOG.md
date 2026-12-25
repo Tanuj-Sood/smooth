@@ -15,6 +15,27 @@ those who use Smooth: what they will notice, in plain words.
   *Settings → Bar*.
 - Search understands `focus 25` and unit conversions such as `10 km to miles`.
 
+## 0.4.1
+
+### Fixed
+
+- Maximized windows end where the bar begins. The space for the bar was not kept before, so it covered their edge.
+- Pinned programs like Steam and Proton VPN have their icon back, and open with a click.
+- Icons of programs in the background stay in the list. Some of them, Proton VPN for one, were gone after a moment.
+- Windows of programs that run as administrator come back when you click them on the bar.
+- Pins keep the order they have on the Windows taskbar, also when some of the programs are open already.
+- Smooth no longer closes right after its start on some versions of Windows when there are a few notifications.
+- The bar no longer waits for the Windows taskbar to answer. That could make it hang, most of all on older versions of Windows 11.
+- Events that repeat every month show all their dates, and "the second Tuesday" or "the last working day" are understood.
+
+### Better
+
+- Win+B goes to the icons of programs in the background. The arrow keys move between them, and Shift+F10 or the menu key opens their
+  menu.
+
+Most of this comes from people who found the cause or sent the fix. Thank you @sakazux, @sh-ayu, @pyrosensei, @pabloescobar-reborn,
+@sivasaiboggu and @MortezaFp!
+
 ## 0.4.0
 
 ### New
