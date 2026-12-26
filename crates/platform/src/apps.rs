@@ -349,9 +349,6 @@ fn shortcut_file(id: &str) -> Option<String> {
             // stem is the display name ("Muse"), which appears inside the
             // package name ("Facebook.Muse_..."). Match that too.
             let packaged_stem = id.contains('!') && !stem.is_empty() && id.to_lowercase().contains(&stem.to_lowercase());
-            if id.contains('!') {
-                crate::util::debug_log(&format!("launch shortcut candidate file={file} aumid={aumid} target={target}"));
-            }
             if aumid.eq_ignore_ascii_case(id) || target.eq_ignore_ascii_case(id) || stem.eq_ignore_ascii_case(id_stem) || packaged_stem {
                 crate::util::debug_log(&format!("launch shortcut file={file} target={target} args={}", prop(&item, &PKEY_Link_Arguments)));
                 return Some(file);
@@ -455,27 +452,70 @@ fn activate_packaged(id: &str) -> bool {
     }
 }
 
-/// Some packaged apps surface only through their declared protocol (a bare
-/// `hatch://` link surfaces Muse, per its manifest). Find the protocol in
-/// the package manifest and open it, generically for any packaged app.
+/// Some packaged apps surface only through their declared protocol: a bare
+/// `scheme://` link is the signal their hidden instance answers. Find the
+/// protocol in the package manifest and open it, generically for any
+/// packaged app. The app id carries the package *family* name
+/// (`Name_publisherhash`); the installed package's full name puts version
+/// and architecture between the two (`Name_version_arch__publisherhash`),
+/// so matching must anchor on both ends, never a plain prefix.
 fn activate_protocol(id: &str) -> bool {
     let Some((family, _)) = id.split_once('!') else { return false };
-    let root = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
-    for key in reg_keys(HKEY_CURRENT_USER, root) {
-        if !key.to_lowercase().starts_with(&family.to_lowercase()) {
-            continue;
-        }
-        let Some(place) = reg_text(HKEY_CURRENT_USER, &format!("{root}\\{key}"), "PackageRootFolder") else { continue };
-        let Ok(manifest) = std::fs::read_to_string(Path::new(&place).join("AppxManifest.xml")) else { continue };
-        for part in manifest.split("windows.protocol").skip(1) {
-            if let Some(name) = part.split("Protocol Name=\"").nth(1).and_then(|t| t.split('"').next()) {
-                crate::util::debug_log(&format!("launch protocol id={id} scheme={name}"));
-                return crate::util::open(&format!("{name}://"));
+    let (name, hash) = family.rsplit_once('_').unwrap_or((family, ""));
+    let ours = |full: &str| {
+        let full = full.to_lowercase();
+        full.starts_with(&format!("{}_", name.to_lowercase())) && (hash.is_empty() || full.ends_with(&format!("_{}", hash.to_lowercase())))
+    };
+    // Places the package may live, most direct first: the shell's own
+    // record for this app id, the AppModel repository, then the
+    // WindowsApps folder itself.
+    let mut places: Vec<String> = vec![];
+    if let Some(place) = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PACKAGE_PLACE)).filter(|p| !p.is_empty()) {
+        places.push(place);
+    }
+    for (root, path) in [
+        (HKEY_CURRENT_USER, r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"),
+        (HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"),
+    ] {
+        for key in reg_keys(root, path).into_iter().filter(|k| ours(k)) {
+            if let Some(place) = reg_text(root, &format!("{path}\\{key}"), "PackageRootFolder") {
+                places.push(place);
             }
         }
     }
-    crate::util::debug_log(&format!("launch protocol id={id} none declared"));
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        let apps = PathBuf::from(program_files).join("WindowsApps");
+        for entry in std::fs::read_dir(&apps).into_iter().flatten().flatten() {
+            if ours(&entry.file_name().to_string_lossy()) {
+                places.push(entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    places.sort();
+    places.dedup();
+    for place in &places {
+        let Ok(manifest) = std::fs::read_to_string(Path::new(place).join("AppxManifest.xml")) else { continue };
+        if let Some(scheme) = protocol_scheme(&manifest) {
+            crate::util::debug_log(&format!("launch protocol id={id} scheme={scheme} place={place}"));
+            return crate::util::open(&format!("{scheme}://"));
+        }
+    }
+    crate::util::debug_log(&format!("launch protocol id={id} none declared places={}", places.len()));
     false
+}
+/// The first protocol scheme a package manifest declares, if any.
+fn protocol_scheme(manifest: &str) -> Option<String> {
+    for part in manifest.split("windows.protocol").skip(1) {
+        // `<uap:Protocol Name="scheme">`, namespace prefix varies.
+        let Some(at) = part.find("Protocol Name=") else { continue };
+        let rest = &part[at + "Protocol Name=".len()..];
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let scheme = rest[1..].split(quote).next().unwrap_or_default();
+        if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+            return Some(scheme.to_owned());
+        }
+    }
+    None
 }
 
 /// What is pinned to the Windows taskbar, in its order.
@@ -671,6 +711,12 @@ pub fn watch(post: Post<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_declared_protocol_is_found_in_the_manifest() {
+        let manifest = r#"<uap:Extension Category="windows.protocol"><uap:Protocol Name="hatch"><uap:DisplayName>x</uap:DisplayName></uap:Protocol></uap:Extension>"#;
+        assert_eq!(protocol_scheme(manifest).as_deref(), Some("hatch"));
+        assert_eq!(protocol_scheme("<Package/>"), None);
+    }
     #[test]
     fn a_shortcut_with_arguments_does_not_own_the_program() {
         let a = |n: &str, t: &str| App { id: n.into(), name: n.into(), target: t.into(), ..Default::default() };
