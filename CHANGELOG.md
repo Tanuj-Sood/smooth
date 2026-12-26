@@ -5,6 +5,19 @@ those who use Smooth: what they will notice, in plain words.
 
 ## Unreleased
 
+### Changed
+
+- Design tokens now drive the shell: one 4px spacing ramp, one type scale, semantic colour roles
+  (good/warn/bad checked for contrast on light and dark surfaces), shared hover/focus state layers
+  with a 2px keyboard focus ring, and the existing spring set as named motion tokens with
+  reduced-motion covering every one. No new polling, no idle cost.
+
+### Fixed
+
+- Minimising with a window's own minimise button now flies it to its bar icon too, even when the
+  window was maximised and covering the bar; before, the icon registry was emptied while the bar was
+  kept off, so the window flew to the default place.
+
 ### Fixed
 
 - Packaged-app launch tries the shell item's default verb first (menu populated before invoking, as a

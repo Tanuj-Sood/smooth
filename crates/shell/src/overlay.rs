@@ -303,7 +303,10 @@ impl Overlay {
         // minimising window can fly to it. Only while the bar is showing
         // on this screen; otherwise the registry for it is emptied and
         // Windows animates as it always has.
-        if st.cfg.bar.animate_from_icons && self.side.shows(Island::Apps) && !self.kept_off {
+        // Keep the registry even while the bar is kept off (a maximised
+        // window covering it): the minimise button must still fly the
+        // window to its icon's resting place, not the default spot.
+        if st.cfg.bar.animate_from_icons && self.side.shows(Island::Apps) {
             let rects = places
                 .iter()
                 .find(|p| p.0 == Island::Apps)
