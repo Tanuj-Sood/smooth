@@ -60,6 +60,13 @@ pub fn reset() {
     RESET.store(true, Relaxed);
 }
 static THREAD: AtomicU32 = AtomicU32::new(0);
+static STARTING: AtomicBool = AtomicBool::new(false);
+/// Is the hook thread alive? The shell watchdog restarts it if not: a
+/// stop/start race once left it dead for good, and every Win shortcut
+/// silently stopped working until Smooth was restarted.
+pub fn running() -> bool {
+    THREAD.load(Relaxed) != 0 || STARTING.load(Relaxed)
+}
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
 
@@ -280,7 +287,14 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let on = On { win: WIN.load(Relaxed), alt_tab: ALT_TAB.load(Relaxed), volume: VOLUME.load(Relaxed), clips: CLIPS.load(Relaxed), switching: SWITCHING.load(Relaxed) };
+                let alt_tab = ALT_TAB.load(Relaxed);
+                // A switcher left open from before a game appeared must never
+                // swallow Alt+Tab once our switcher is off: native switching
+                // is the whole point of turning it off.
+                if !alt_tab {
+                    SWITCHING.store(false, Relaxed);
+                }
+                let on = On { win: WIN.load(Relaxed), alt_tab, volume: VOLUME.load(Relaxed), clips: CLIPS.load(Relaxed), switching: alt_tab && SWITCHING.load(Relaxed) };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
@@ -322,7 +336,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 /// Install the hook. Does nothing if it is already there.
 pub fn start(post: Post<Key>) {
-    if THREAD.load(Relaxed) != 0 {
+    if THREAD.load(Relaxed) != 0 || STARTING.swap(true, Relaxed) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -338,6 +352,7 @@ pub fn start(post: Post<Key>) {
             let _ = UnhookWindowsHookEx(h);
         }
         THREAD.store(0, Relaxed);
+        STARTING.store(false, Relaxed);
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
 }
@@ -348,8 +363,11 @@ pub fn stop() {
         unsafe {
             let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
         }
-        for _ in 0..50 {
-            if THREAD.load(Relaxed) == 0 {
+        // Wait properly: returning while the old thread is still dying made
+        // the next start() a no-op, after which the thread exited and the
+        // hook was gone for good.
+        for _ in 0..1000 {
+            if THREAD.load(Relaxed) == 0 && !STARTING.load(Relaxed) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));

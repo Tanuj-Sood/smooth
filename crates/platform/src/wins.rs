@@ -531,13 +531,21 @@ pub fn fullscreen_when_restored(h: isize) -> bool {
 /// a 2560x1600 screen counts; an ordinary frameless popup does not. While
 /// one exists the shell must not offer its own Alt+Tab at all: switching
 /// to and from an exclusive-full-screen game is native Windows work.
-fn game_place(r: RECT, screen: RECT, style: WINDOW_STYLE) -> bool {
-    if !style.contains(WS_POPUP) || style.contains(WS_CAPTION) || style.contains(WS_THICKFRAME) {
-        return false;
-    }
+fn game_place(r: RECT, screen: RECT, style: WINDOW_STYLE, zoomed: bool) -> bool {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let (sw, sh) = (screen.right - screen.left, screen.bottom - screen.top);
-    sw > 0 && sh > 0 && w * 100 >= sw * 95 && h * 100 >= sh * 80
+    if !(sw > 0 && sh > 0 && w * 100 >= sw * 95 && h * 100 >= sh * 80) {
+        return false;
+    }
+    // Frameless is the usual full-screen surface. But engines differ: some
+    // keep caption/thick-frame bits on a window that still spans the screen
+    // and changes the display mode, and missing those left our own Alt+Tab
+    // intercepting the return. A screen-spanning restored place that is not
+    // a maximised ordinary window counts either way; a maximised app's
+    // restored place is its smaller pre-maximise rectangle, so it does not
+    // trip this.
+    let frameless = style.contains(WS_POPUP) && !style.contains(WS_CAPTION) && !style.contains(WS_THICKFRAME);
+    frameless || !zoomed
 }
 pub fn fullscreen_game(h: isize) -> bool {
     unsafe {
@@ -560,7 +568,7 @@ pub fn fullscreen_game(h: isize) -> bool {
             return false;
         }
         let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
-        game_place(p.rcNormalPosition, i.rcMonitor, style)
+        game_place(p.rcNormalPosition, i.rcMonitor, style, IsZoomed(w).as_bool() || p.flags.contains(WPF_RESTORETOMAXIMIZED))
     }
 }
 pub fn any_fullscreen_game(hs: &[isize]) -> bool {
@@ -733,12 +741,13 @@ mod tests {
     fn game_place_is_a_frameless_screen_sized_window() {
         let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
         // Rocket League: 2560x1440 on a 2560x1600 desktop.
-        assert!(game_place(RECT { left: 0, top: 80, right: 2560, bottom: 1520 }, screen, WS_POPUP));
-        assert!(game_place(screen, screen, WS_POPUP));
-        assert!(!game_place(RECT { left: 0, top: 0, right: 1280, bottom: 800 }, screen, WS_POPUP), "ordinary popup");
-        assert!(!game_place(screen, screen, WS_POPUP | WS_CAPTION), "framed");
-        assert!(!game_place(screen, screen, WS_POPUP | WS_THICKFRAME), "resizable");
-        assert!(!game_place(screen, screen, WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE), "maximised app");
+        assert!(game_place(RECT { left: 0, top: 80, right: 2560, bottom: 1520 }, screen, WS_POPUP, false));
+        assert!(game_place(screen, screen, WS_POPUP, false));
+        assert!(game_place(RECT { left: 0, top: 80, right: 2560, bottom: 1520 }, screen, WS_CAPTION | WS_THICKFRAME, false), "engine keeping frame bits");
+        assert!(!game_place(RECT { left: 0, top: 0, right: 1280, bottom: 800 }, screen, WS_POPUP, false), "ordinary popup");
+        assert!(!game_place(screen, screen, WS_POPUP | WS_CAPTION, true), "maximised framed");
+        assert!(!game_place(screen, screen, WS_POPUP | WS_THICKFRAME, true), "maximised resizable");
+        assert!(!game_place(screen, screen, WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE, true), "maximised app");
     }
     #[test]
     fn click_through_and_overlay_styles() {

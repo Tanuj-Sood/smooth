@@ -176,6 +176,12 @@ pub struct App {
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
+    /// The window step-aside engaged for. It does not end while that window
+    /// is still in front, even if it momentarily stops looking full-screen
+    /// mid display-mode change: ending it restarted the hook, re-hid the
+    /// taskbar and raised our overlays over the game, which minimised it
+    /// again about a second after a successful return.
+    game_front: isize,
     /// A full-screen game exists, even minimised: Alt+Tab stays native.
     pub game_present: bool,
     /// Windows Win+D minimised, to bring back on the next Win+D.
@@ -278,6 +284,7 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            game_front: 0,
             game_present: false,
             desktop_hidden: vec![],
             visible: true,
@@ -756,8 +763,14 @@ impl App {
         }
         if ACTIVATED.contains(&code) {
             self.activated();
-            for s in &self.screens {
-                s.raise();
+            // Never re-raise our full-screen topmost overlays over a
+            // full-screen game that is changing display mode: that is
+            // enough to make an exclusive-full-screen game minimise
+            // itself again, which reads as Alt+Tab being broken.
+            if !self.game_present {
+                for s in &self.screens {
+                    s.raise();
+                }
             }
         }
         self.after(Tick::Windows, 40);
@@ -1195,6 +1208,9 @@ impl App {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         util::DEBUG_LOG.store(g.debug_log, Relaxed);
+        if g.debug_log {
+            util::debug_log(&format!("debug log on, game_present={} game={}", self.game_present, self.game));
+        }
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::ALT_TAB.store(on && g.alt_tab && !self.game_present, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -1375,7 +1391,19 @@ impl App {
         }
         keys::ALT_TAB.store(!present && !self.run.trial && self.st.cfg.general.alt_tab, Relaxed);
         let front_full = wins::fullscreen(front).is_some();
-        let game = smooth_core::config::step_aside_for_game(self.st.cfg.games.step_aside, front_full, !covered.is_empty(), wins::game_running());
+        let mut game = smooth_core::config::step_aside_for_game(self.st.cfg.games.step_aside, front_full, !covered.is_empty(), wins::game_running());
+        if game && front != 0 {
+            self.game_front = front;
+        }
+        if !game && self.game && front != 0 && front == self.game_front && wins::exists(front) && !self.st.wins.iter().any(|w| w.hwnd == front && w.minimized) {
+            // The game is still in front; it only stopped covering the
+            // screen for a moment while the display mode settles. Stay
+            // stepped aside until something else actually comes forward.
+            game = true;
+        }
+        if !game {
+            self.game_front = 0;
+        }
         if game != self.game {
             util::debug_log(&format!("step_aside game={game} front={front} front_fullscreen={front_full} covered={covered:?}"));
             self.game = game;
@@ -1403,6 +1431,44 @@ impl App {
         }
         self.covered = covered;
         self.aside();
+        if present && keys::SWITCHING.load(Relaxed) {
+            keys::reset();
+        }
+        if !game {
+            // Recovery: overlays hidden for a game activation that did not
+            // land come back on the next look, never stay gone.
+            for s in &self.screens {
+                s.vanish(false);
+            }
+            // Watchdog: if the keyboard hook died (stop/start race around a
+            // game), Win shortcuts die silently with it. Bring it back
+            // without needing a Smooth restart.
+            let g = &self.st.cfg.general;
+            if !self.run.trial && (g.win_key || g.alt_tab || g.media_keys || g.clips_key) && !keys::running() {
+                util::debug_log("hook watchdog: restarting dead keyboard hook");
+                keys::reset();
+                keys::start(self.link.post(Msg::Key));
+            }
+            if front == 0 {
+                // Nothing in front after a failed switch: forget any
+                // modifier the machine thinks is held.
+                keys::reset();
+            }
+        }
+    }
+    /// Bring a window forward. For a full-screen game, our overlays leave
+    /// first: a full-screen topmost window over a game changing display
+    /// mode makes it minimise itself again. look_around brings the bar
+    /// back if the activation does not land.
+    pub fn bring_forward(&mut self, h: isize) {
+        if wins::fullscreen_game(h) || wins::fullscreen(h).is_some() {
+            util::debug_log(&format!("bring_forward game h={h} overlays hidden first"));
+            for s in &self.screens {
+                s.vanish(true);
+            }
+            self.after(Tick::Look, 1500);
+        }
+        wins::activate(h);
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
@@ -1918,7 +1984,7 @@ impl App {
         }
         let g = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key, c.bar.reserve_space, c.bar.hide, c.bar.voice_pill)
+            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key, g.debug_log, c.bar.reserve_space, c.bar.hide, c.bar.voice_pill)
         };
         if g(&was) != g(&now) {
             self.take_over();

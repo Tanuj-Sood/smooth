@@ -128,7 +128,7 @@ impl App {
                     self.end_switch();
                 }
                 self.close(false);
-                wins::activate(h);
+                self.bring_forward(h);
             }
             Act::CloseWindow(h) => {
                 wins::close(h);
@@ -447,12 +447,12 @@ impl App {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
+                self.bring_forward(*w.last().unwrap());
             }
             None => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(first);
+                self.bring_forward(first);
             }
         }
     }

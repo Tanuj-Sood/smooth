@@ -9,7 +9,9 @@ those who use Smooth: what they will notice, in plain words.
 
 - Alt+Tab with a full-screen game running is Windows' own again, in both directions, exactly as stock: while a
   game exists, even minimised, Smooth does not intercept Alt+Tab or fight the display-mode change with repeated
-  activation. Clicking the game's bar icon switches once, natively.
+  activation. Clicking the game's bar icon switches once, natively. The bar's windows also leave before a game
+  comes forward and are never raised over it, and stepping aside does not end while the game is still in front,
+  so a game that has just come back is not minimised again a second later.
 
 ### New
 

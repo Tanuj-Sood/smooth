@@ -797,9 +797,14 @@ impl Overlay {
             let _ = s.glass.press(true, None).and_then(|_| s.glass.press(false, motion.bounce()));
         }
     }
-    /// For games: not even the thread at the edge stays.
+    /// For games: not even the thread at the edge stays. Both windows go:
+    /// the showing window is full-screen and topmost, and leaving it up
+    /// over an exclusive-full-screen game changing display mode can make
+    /// the game drop straight back to minimised. Coming back respects a
+    /// bar that is meant to be gone (full-screen video) on this screen.
     pub fn vanish(&self, gone: bool) {
         win::visible(self.input, !gone);
+        win::visible(self.show, !gone && self.side != Side::Gone);
     }
 
     /// Finish what was scheduled. Returns when to look again.
