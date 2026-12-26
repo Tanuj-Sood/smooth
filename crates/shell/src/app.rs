@@ -184,6 +184,12 @@ pub struct App {
     game_front: isize,
     /// A full-screen game exists, even minimised: Alt+Tab stays native.
     pub game_present: bool,
+    /// Since when nobody has been in front while stepped aside.
+    nobody_since: Option<Instant>,
+    /// A display rebuild is owed once no game is present: rebuilding
+    /// creates new full-screen topmost overlay windows, and doing that
+    /// over a game changing display mode minimises it again.
+    rebuild_pending: bool,
     /// Windows Win+D minimised, to bring back on the next Win+D.
     desktop_hidden: Vec<isize>,
     visible: bool,
@@ -286,6 +292,8 @@ impl App {
             game: false,
             game_front: 0,
             game_present: false,
+            nobody_since: None,
+            rebuild_pending: false,
             desktop_hidden: vec![],
             visible: true,
             listening: false,
@@ -566,7 +574,11 @@ impl App {
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
-            Tick::Cover => taskbar::cover(),
+            Tick::Cover => {
+                if !self.game_present {
+                    taskbar::cover();
+                }
+            }
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
                 if self.soft {
@@ -724,14 +736,18 @@ impl App {
             Ev::Power => self.power(),
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
-                if !self.run.trial {
+                if self.game_present {
+                    util::debug_log("explorer event ignored: game present");
+                } else if !self.run.trial {
                     taskbar::cover_again();
                 }
-                for s in &mut self.screens {
-                    s.forget_strip();
+                if !self.game_present {
+                    for s in &mut self.screens {
+                        s.forget_strip();
+                    }
+                    self.reserve();
+                    self.after(Tick::Cover, 1500);
                 }
-                self.reserve();
-                self.after(Tick::Cover, 1500);
             }
             Ev::Ending => {
                 self.screen_time();
@@ -771,6 +787,8 @@ impl App {
                 for s in &self.screens {
                     s.raise();
                 }
+            } else {
+                util::debug_log(&format!("shell activated h={h} overlays not raised: game present"));
             }
         }
         self.after(Tick::Windows, 40);
@@ -944,7 +962,9 @@ impl App {
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Taskbar) => {
-                if !self.run.trial {
+                if self.game_present {
+                    util::debug_log("taskbar cover skipped: game present");
+                } else if !self.run.trial {
                     taskbar::cover();
                     self.after(Tick::Cover, 300);
                 }
@@ -1167,6 +1187,21 @@ impl App {
     }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
+        if self.game_present {
+            // The display mode change IS the game arriving (2560x1600
+            // desktop, 2560x1440 game). Rebuilding overlays now puts new
+            // full-screen topmost windows over it and it minimises
+            // itself about a second after a successful return. Wait
+            // until the game is gone; look_around retries then.
+            if !self.rebuild_pending {
+                util::debug_log("rebuild deferred: game present");
+            }
+            self.rebuild_pending = true;
+            self.after(Tick::Display, 2000);
+            return;
+        }
+        self.rebuild_pending = false;
+        util::debug_log("rebuild now");
         let same = {
             let now = self.monitors();
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
@@ -1181,6 +1216,12 @@ impl App {
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
+        if self.game_present {
+            util::debug_log("start_over deferred: game present");
+            self.rebuild_pending = true;
+            self.after(Tick::Display, 2000);
+            return;
+        }
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1208,9 +1249,7 @@ impl App {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         util::DEBUG_LOG.store(g.debug_log, Relaxed);
-        if g.debug_log {
-            util::debug_log(&format!("debug log on, game_present={} game={}", self.game_present, self.game));
-        }
+        util::debug_log(&format!("take_over game_present={} game={}", self.game_present, self.game));
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::ALT_TAB.store(on && g.alt_tab && !self.game_present, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -1225,18 +1264,20 @@ impl App {
         } else {
             keys::stop();
         }
-        if on && g.replace_taskbar {
+        if on && g.replace_taskbar && !self.game_present {
             taskbar::hide();
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
             tray::start(self.link.post(Msg::Tray));
-        } else if on {
+        } else if on && !self.game_present {
             tray::stop();
             taskbar::give_back(Duration::ZERO);
             self.st.tray.clear();
         }
-        self.reserve();
+        if !self.game_present {
+            self.reserve();
+        }
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
@@ -1395,14 +1436,29 @@ impl App {
         if game && front != 0 {
             self.game_front = front;
         }
-        if !game && self.game && front != 0 && front == self.game_front && wins::exists(front) && !self.st.wins.iter().any(|w| w.hwnd == front && w.minimized) {
-            // The game is still in front; it only stopped covering the
-            // screen for a moment while the display mode settles. Stay
-            // stepped aside until something else actually comes forward.
+        if front == 0 && self.game {
+            self.nobody_since.get_or_insert_with(Instant::now);
+        } else if front != 0 {
+            self.nobody_since = None;
+        }
+        let nobody_ms = self.nobody_since.map_or(0, |t| t.elapsed().as_millis() as u64);
+        if !game
+            && smooth_core::config::hold_step_aside(self.game, present, front, self.game_front, nobody_ms)
+            && (front == 0 || wins::exists(front) && !self.st.wins.iter().any(|w| w.hwnd == front && w.minimized))
+        {
+            // The game is still in front, or nobody is: it only stopped
+            // covering the screen for a moment while the display mode
+            // settles. Stay stepped aside until something else actually
+            // comes forward (or the grace period runs out).
             game = true;
+            util::debug_log(&format!("look_around hold step_aside front={front} nobody_ms={nobody_ms}"));
         }
         if !game {
             self.game_front = 0;
+            self.nobody_since = None;
+        }
+        if present {
+            util::debug_log(&format!("look_around present=true game={game} front={front} front_fullscreen={front_full} covered={covered:?}"));
         }
         if game != self.game {
             util::debug_log(&format!("step_aside game={game} front={front} front_fullscreen={front_full} covered={covered:?}"));
@@ -1430,13 +1486,17 @@ impl App {
             }
         }
         self.covered = covered;
-        self.aside();
+        if !game {
+            self.aside();
+        }
         if present && keys::SWITCHING.load(Relaxed) {
             keys::reset();
         }
-        if !game {
+        if !game && !present {
             // Recovery: overlays hidden for a game activation that did not
-            // land come back on the next look, never stay gone.
+            // land come back on the next look, never stay gone. Never
+            // while a game is present: raising overlays over it is what
+            // knocks it back down.
             for s in &self.screens {
                 s.vanish(false);
             }
@@ -1454,6 +1514,10 @@ impl App {
                 // modifier the machine thinks is held.
                 keys::reset();
             }
+        }
+        if !present && self.rebuild_pending {
+            util::debug_log("rebuild retry: game gone");
+            self.rebuild();
         }
     }
     /// Bring a window forward. For a full-screen game, our overlays leave

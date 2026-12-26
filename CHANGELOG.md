@@ -7,6 +7,11 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Returning to a full-screen game at a different resolution no longer drops back to minimised about a second
+  later: the display-mode change no longer triggers an overlay rebuild over the game, step-aside holds through
+  the nobody-in-front moment, and nothing periodic touches windows, the taskbar or the keyboard hook while a
+  game is present.
+
 - Alt+Tab with a full-screen game running is Windows' own again, in both directions, exactly as stock: while a
   game exists, even minimised, Smooth does not intercept Alt+Tab or fight the display-mode change with repeated
   activation. Clicking the game's bar icon switches once, natively. The bar's windows also leave before a game

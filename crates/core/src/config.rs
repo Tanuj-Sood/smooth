@@ -263,6 +263,16 @@ pub fn step_aside_for_game(enabled: bool, front_fullscreen: bool, covered: bool,
     enabled && (front_fullscreen || covered && d3d_fullscreen)
 }
 
+/// Hold step-aside through the nobody-in-front transient after a game
+/// activation: the game drops foreground for a moment mid display-mode
+/// change, and ending step-aside then (hook restart, taskbar re-hide,
+/// overlay raise, display rebuild) knocks it back to minimised. Hold
+/// while the game window is still in front, or while nobody is, for a
+/// grace period; end only when something else actually comes forward.
+pub fn hold_step_aside(was_game: bool, present: bool, front: isize, game_front: isize, nobody_ms: u64) -> bool {
+    was_game && present && (front == game_front && front != 0 || front == 0 && nobody_ms < 5000)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Games {
@@ -540,6 +550,12 @@ mod tests {
         assert!(!step_aside_for_game(true, false, false, true), "report alone, nothing covered");
         assert!(!step_aside_for_game(false, true, true, true), "setting off");
         assert!(!Config::default().general.debug_log);
+        assert!(hold_step_aside(true, true, 7, 7, 0), "game still in front");
+        assert!(hold_step_aside(true, true, 0, 7, 1200), "nobody in front, within grace");
+        assert!(!hold_step_aside(true, true, 0, 7, 6000), "grace over");
+        assert!(!hold_step_aside(true, true, 9, 7, 0), "something else came forward");
+        assert!(!hold_step_aside(true, false, 0, 7, 0), "game gone");
+        assert!(!hold_step_aside(false, true, 0, 0, 0), "was not stepped aside");
     }
     #[test]
     fn system_islands_stay_together_at_every_size() {
