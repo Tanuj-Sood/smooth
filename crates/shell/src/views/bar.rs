@@ -132,6 +132,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                     Act::Toggle(What::Quick(Quick::Bluetooth)),
                 )
             }
+            Pill::Voice => (format!("Discord: {}", if st.sound.mic_muted == Some(true) { tr("Microphone muted") } else { tr("Microphone live") }), Act::MicMute),
             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
             _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
         }),
@@ -592,23 +593,37 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(18.0);
         }
+        Pill::Voice => {
+            let muted = st.sound.mic_muted == Some(true);
+            f.gap(14.0);
+            f.icon(g::MIC, 16.0, if muted { c.bad } else { c.good });
+            f.gap(9.0);
+            f.text("Discord", 13.0, 600, c.text);
+            f.gap(8.0);
+            f.text(if muted { tr("Muted") } else { tr("Live") }, 12.5, 400, if muted { c.bad } else { c.dim });
+            f.gap(16.0);
+        }
         Pill::Media => {
             let Some(t) = &st.track else { return };
-            f.gap(8.0);
-            f.add(30.0, |ui, r| {
-                let r = r.center(30.0, 30.0);
+            f.gap(6.0);
+            // The cover, with how far through the track as a ring around it.
+            let through = smooth_core::lyrics::progress(t.position, t.duration, t.at.elapsed().as_secs_f64(), t.playing);
+            f.add(34.0, |ui, r| {
+                let r = r.center(34.0, 34.0);
+                ui.p.ring(r.cx(), r.cy(), 15.5, 2.2, through, music_color(st), c.track);
+                let cover = r.center(26.0, 26.0);
                 match &st.cover {
-                    Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
-                    None => ui.picture(&IconRef::App(t.app.clone()), r),
+                    Some(k) => ui.p.image(&k.1, cover, 8.0, 1.0),
+                    None => ui.picture(&IconRef::App(t.app.clone()), cover),
                 }
             });
             f.gap(10.0);
-            let second = st.lyric().unwrap_or(&t.artist);
+            let second = if st.cfg.bar.lyrics_line { st.lyric() } else { None }.unwrap_or(&t.artist);
             let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(second, 11.5, 400, None).0).ceil() + 2.0;
             let shown = w.clamp(60.0, 210.0);
             f.add(shown, |ui, r| {
                 let full = ui.p.measure(&t.title, 13.0, 600);
-                let second = st.lyric().unwrap_or(&t.artist);
+                let second = if st.cfg.bar.lyrics_line { st.lyric() } else { None }.unwrap_or(&t.artist);
                 let (title, artist) = if second.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
                 if full > r.w && st.cfg.look.marquee && st.look.animations {
@@ -617,7 +632,7 @@ fn pill(f: &mut Flow, st: &State) {
                     ui.p.text(&t.title, title, style);
                 }
                 if let Some(a) = artist {
-                    ui.text(second, a, 11.5, 400, if st.lyric().is_some() { c.accent } else { c.dim });
+                    ui.text(second, a, 11.5, 400, if st.cfg.bar.lyrics_line && st.lyric().is_some() { c.accent } else { c.dim });
                 }
             });
             f.gap(14.0);

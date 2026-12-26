@@ -159,7 +159,7 @@ impl Palette {
                 track: Color::WHITE.alpha(0.12),
                 well: Color::WHITE.alpha(0.065),
                 raised: Color::WHITE.alpha(0.17),
-                glow: Color::WHITE.alpha(0.065),
+                glow: Color::WHITE.alpha(0.06),
                 line: Color::WHITE.alpha(0.09),
                 accent,
                 on_accent,
@@ -194,7 +194,7 @@ impl Palette {
                 tint: (base.alpha(strength), base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6).alpha((strength + 0.06).min(0.97))),
                 solid: Color::from_hsl(h, 0.16, 0.95),
                 rim: Color::WHITE.alpha(0.7),
-                good: rgb(0x16a34a),
+                good: rgb(0x15803d),
                 warn: rgb(0xb45309),
                 bad: rgb(0xdc2626),
             }
@@ -205,6 +205,16 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_roles_read_on_their_surface() {
+        for dark in [true, false] {
+            let p = Palette::new(dark, rgb(0x7aa2f7), 0.8);
+            for role in [p.good, p.warn, p.bad] {
+                assert!(role.contrast(p.solid) >= 3.0, "dark={dark} role {} vs solid {}", role.hex(), p.solid.hex());
+            }
+            assert!(p.text.contrast(p.solid) >= 7.0);
+        }
+    }
     #[test]
     fn hsl_round_trip() {
         for c in [0x336699, 0xffcc00, 0x10ff80, 0x7f7f7f, 0xd76689] {

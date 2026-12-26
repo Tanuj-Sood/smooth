@@ -5,7 +5,55 @@ those who use Smooth: what they will notice, in plain words.
 
 ## Unreleased
 
+### Changed
+
+- Design tokens now drive the shell: one 4px spacing ramp, one type scale, semantic colour roles
+  (good/warn/bad checked for contrast on light and dark surfaces), shared hover/focus state layers
+  with a 2px keyboard focus ring, and the existing spring set as named motion tokens with
+  reduced-motion covering every one. No new polling, no idle cost.
+
+### Fixed
+
+- Minimising with a window's own minimise button now flies it to its bar icon too, even when the
+  window was maximised and covering the bar; before, the icon registry was emptied while the bar was
+  kept off, so the window flew to the default place.
+
+### Fixed
+
+- Packaged-app launch tries the shell item's default verb first (menu populated before invoking, as a
+  double-click does) and each door is verified for 2.5 seconds instead of 5, so a failing launch
+  sequence finishes sooner. The debug log now names the window that makes a full-screen game "present".
+
+- Launching a packaged app from the bar or search now believes it only once a window actually shows. The
+  pinned shortcut is tried first, as Explorer does, then activation, the Apps folder and the program behind
+  the name, each checked for a visible window before the next is tried, including the app's own declared protocol
+  (a bare protocol link is how some packaged apps surface) and a foreground grant for the new process — a tray-hidden single-instance app
+  that accepted activation but showed nothing no longer leaves the click doing nothing. A hidden window the
+  app already owns is surfaced directly first, and the package's own executable is started as a further
+  door, with a foreground grant before every attempt. Where no shortcut file stands for the app, one carrying
+  its app id is made and opened, as a taskbar pin's shortcut works, and the shell item's own open verb is
+  tried too. Repeated clicks while a launch is still walking its doors no longer start rival launch
+  sequences for the same app.
+- Returning to a full-screen game at a different resolution no longer drops back to minimised about a second
+  later: the display-mode change no longer triggers an overlay rebuild over the game, step-aside holds through
+  the nobody-in-front moment, and nothing periodic touches windows, the taskbar or the keyboard hook while a
+  game is present.
+
+- Alt+Tab with a full-screen game running is Windows' own again, in both directions, exactly as stock: while a
+  game exists, even minimised, Smooth does not intercept Alt+Tab or fight the display-mode change with repeated
+  activation. Clicking the game's bar icon switches once, natively. The bar's windows also leave before a game
+  comes forward and are never raised over it, and stepping aside does not end while the game is still in front,
+  so a game that has just come back is not minimised again a second later.
+
 ### New
+
+- Experiment: a voice pill while you are in a Discord voice call, muted or not (Settings, Bar, Voice pill, off by
+  default). It says whether the microphone is live or muted, and a click mutes it. Who is speaking is not shown:
+  Discord only tells registered apps the user has authorised.
+- The pill's cover art wears a ring showing how far through the track it is, and the lyric line in the bar has its
+  own switch (Settings, Bar).
+- Quick settings gains microphone mute, a camera switch and a power-mode tile that steps Efficiency, Balanced,
+  Performance. Night light still opens the Windows switch; Windows offers no way to flip it directly.
 
 - Experiment, off by default (Settings, Bar, Animate from bar icons): windows minimise to and restore from their bar icon.
 
@@ -19,10 +67,26 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Pinned apps start through their pinned shortcut itself, exactly as Explorer starts them, arguments and working
+  directory included. Apps whose shortcut is a stub launcher (it hops and nothing opens when started by name)
+  open properly again.
+
+- Win+V opens what you copied even when remembering copies is switched off; before, the key fell through to
+  Windows, whose clipboard panel is tied to the hidden taskbar, and nothing opened. Win+M minimises everything,
+  Win+Shift+M brings it back, and Win+N opens the home panel with notifications and calendar, for the same reason.
+- Returning to a full-screen game at another resolution (a 2560x1440 game on a 2560x1600 screen) lands first try
+  from Alt+Tab and from the bar icon alike: the switch now borrows the foreground rights of the window in front,
+  switches the way Windows itself does, and keeps asking while the display mode settles.
+
+- Minimised windows that run as administrator (Task Manager among them) come back from the bar again, and apps hidden
+  to the tray or packaged as Store apps open from their bar icon instead of doing nothing.
 - Disk, Memory and Processor stay together on the same side of the pill at every bar size. Switching Memory off and
   on no longer exiles it to the far end of the bar, and a file that already has it there is gathered back.
 - Full-screen games get the keyboard entirely, whatever launcher they came from: native Alt+Tab, Win+R and Win+D in game.
 - Alt+Tab back into a minimised full-screen game keeps asking until it is in front, instead of giving up after one dropped request.
+- Returning to a full-screen game by clicking its bar icon works first try, repeatedly, in any order with Alt+Tab.
+  Bringing a window forward is now always verified, not only when it was minimised, and full-screen windows are not
+  given a minimise flight path.
 - Win+D shows the desktop and brings the windows back while the taskbar is replaced.
 - Win+R opens the Run dialog of Windows again while the taskbar is replaced, and typing `run` in search offers it too.
 - New versions are only looked for when you click in Settings → About. Nothing is checked in the background and there is no

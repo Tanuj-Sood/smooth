@@ -24,6 +24,14 @@ pub enum Key {
     Desktop,
     /// Win+V: what was copied.
     Clips,
+    /// Win+M: minimise everything. Explorer owns this and does nothing with
+    /// its taskbar hidden, so it is ours, like Win+D.
+    MinimiseAll,
+    /// Win+Shift+M: bring back what Win+M minimised.
+    RestoreAll,
+    /// Win+N: notifications and calendar. Explorer's panel is tied to its
+    /// hidden taskbar clock, so this opens the home panel instead.
+    Notifications,
     /// Alt+Tab pressed; true goes backwards.
     Switch(bool),
     /// Alt released: go to the chosen window.
@@ -41,7 +49,24 @@ pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
+/// Ask the hook thread to forget every modifier it thinks is held.
+static RESET: AtomicBool = AtomicBool::new(false);
+/// Forget held Win/Alt/Shift and any half-finished switch. Called whenever
+/// a full-screen game appears or goes, and after switching to one: a
+/// release that went to the game must never leave Alt or Win logically
+/// stuck, eating every shortcut after.
+pub fn reset() {
+    SWITCHING.store(false, Relaxed);
+    RESET.store(true, Relaxed);
+}
 static THREAD: AtomicU32 = AtomicU32::new(0);
+static STARTING: AtomicBool = AtomicBool::new(false);
+/// Is the hook thread alive? The shell watchdog restarts it if not: a
+/// stop/start race once left it dead for good, and every Win shortcut
+/// silently stopped working until Smooth was restarted.
+pub fn running() -> bool {
+    THREAD.load(Relaxed) != 0 || STARTING.load(Relaxed)
+}
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
 
@@ -95,6 +120,9 @@ struct Held {
 }
 
 impl Machine {
+    fn reset(&mut self) {
+        *self = Machine::default();
+    }
     /// Some releases never arrive: after Win+L they go to the lock screen, and a program
     /// running as administrator keeps its keys to itself. Without this the letters typed next
     /// would be taken for shortcuts.
@@ -208,6 +236,9 @@ impl Machine {
                     // Explorer answers Win+D itself, but with its taskbar hidden it does
                     // nothing, so this one is ours too. Win+Shift+D stays with Windows.
                     0x44 if !self.shift => Some(Key::Desktop),
+                    0x4D if !self.shift => Some(Key::MinimiseAll),
+                    0x4D if self.shift => Some(Key::RestoreAll),
+                    0x4E if !self.shift => Some(Key::Notifications),
                     _ => None,
                 };
                 if let Some(k) = k {
@@ -256,12 +287,22 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let on = On { win: WIN.load(Relaxed), alt_tab: ALT_TAB.load(Relaxed), volume: VOLUME.load(Relaxed), clips: CLIPS.load(Relaxed), switching: SWITCHING.load(Relaxed) };
+                let alt_tab = ALT_TAB.load(Relaxed);
+                // A switcher left open from before a game appeared must never
+                // swallow Alt+Tab once our switcher is off: native switching
+                // is the whole point of turning it off.
+                if !alt_tab {
+                    SWITCHING.store(false, Relaxed);
+                }
+                let on = On { win: WIN.load(Relaxed), alt_tab, volume: VOLUME.load(Relaxed), clips: CLIPS.load(Relaxed), switching: alt_tab && SWITCHING.load(Relaxed) };
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
+                    }
+                    if RESET.swap(false, Relaxed) {
+                        m.reset();
                     }
                     m.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
                     if on.switching && !m.alt && !held(VK_MENU) {
@@ -295,7 +336,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 /// Install the hook. Does nothing if it is already there.
 pub fn start(post: Post<Key>) {
-    if THREAD.load(Relaxed) != 0 {
+    if THREAD.load(Relaxed) != 0 || STARTING.swap(true, Relaxed) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -311,6 +352,7 @@ pub fn start(post: Post<Key>) {
             let _ = UnhookWindowsHookEx(h);
         }
         THREAD.store(0, Relaxed);
+        STARTING.store(false, Relaxed);
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
 }
@@ -321,8 +363,11 @@ pub fn stop() {
         unsafe {
             let _ = PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0));
         }
-        for _ in 0..50 {
-            if THREAD.load(Relaxed) == 0 {
+        // Wait properly: returning while the old thread is still dying made
+        // the next start() a no-op, after which the thread exited and the
+        // hook was gone for good.
+        for _ in 0..1000 {
+            if THREAD.load(Relaxed) == 0 && !STARTING.load(Relaxed) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -447,6 +492,91 @@ mod tests {
         run(&mut m, &ALL, &[(LWIN, true), (0x4C, true)]);
         m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
         assert_eq!(m.step(0x41, true, &ALL), Verdict::default(), "just the letter a");
+    }
+    #[test]
+    fn every_windows_shortcut_is_ours_or_windows() {
+        // Ours: the ones Explorer answers from its hidden taskbar, plus our panels.
+        for (vk, shift, key) in [
+            (0x56, false, Key::Clips),
+            (0x41, false, Key::Quick),
+            (0x42, false, Key::Tray),
+            (0x53, false, Key::Search),
+            (0x51, false, Key::Search),
+            (0x52, false, Key::Run),
+            (0x44, false, Key::Desktop),
+            (0x4D, false, Key::MinimiseAll),
+            (0x4D, true, Key::RestoreAll),
+            (0x4E, false, Key::Notifications),
+        ] {
+            let mut keys = vec![(LWIN, true)];
+            if shift {
+                keys.push((VK_LSHIFT.0, true));
+            }
+            keys.push((vk, true));
+            let v = run(&mut Machine::default(), &ALL, &keys);
+            assert_eq!(v.last().unwrap().key, Some(key), "vk {vk:#x} shift {shift}");
+            assert!(v.last().unwrap().swallow);
+        }
+        // Windows': shell-service shortcuts keep working with the taskbar hidden
+        // (Explorer window, Settings, lock, screenshot, task view, snap, emoji,
+        // voice, game bar, Win+X menu, accessibility, cast, widgets, snap
+        // layouts, feedback, display, input switch, HDR) and must pass through
+        // untouched, with no Start afterwards.
+        for (vk, shift) in [
+            (0x45, false),
+            (0x49, false),
+            (0x4C, false),
+            (0x53, true),
+            (TAB, false),
+            (VK_LEFT.0, false),
+            (VK_RIGHT.0, false),
+            (VK_UP.0, false),
+            (VK_DOWN.0, false),
+            (VK_SPACE.0, false),
+            (0xBE, false),
+            (0x48, false),
+            (0x47, false),
+            (0x58, false),
+            (0x55, false),
+            (0x4B, false),
+            (0x57, false),
+            (0x5A, false),
+            (0x46, false),
+            (0x50, false),
+            (0x54, false),
+            (0x43, false),
+            (VK_HOME.0, false),
+        ] {
+            let mut keys = vec![(LWIN, true)];
+            if shift {
+                keys.push((VK_LSHIFT.0, true));
+            }
+            keys.extend([(vk, true), (vk, false)]);
+            if shift {
+                keys.push((VK_LSHIFT.0, false));
+            }
+            keys.push((LWIN, false));
+            assert!(run(&mut Machine::default(), &ALL, &keys).iter().all(|v| *v == Verdict::default()), "vk {vk:#x} shift {shift} stays with Windows");
+        }
+    }
+    #[test]
+    fn reset_forgets_stuck_modifiers() {
+        let mut m = Machine::default();
+        // Alt and Win held, Tab eaten by the switcher, then the game took
+        // the releases: without a reset every key after is a shortcut.
+        run(&mut m, &ALL, &[(ALT, true), (TAB, true), (LWIN, true)]);
+        m.reset();
+        assert_eq!(m.step(TAB, true, &ALL), Verdict::default(), "plain Tab again");
+        assert_eq!(m.step(0x56, true, &ALL), Verdict::default(), "plain V, not Win+V");
+        assert_eq!(m.step(0x44, true, &ALL), Verdict::default(), "plain D, not Win+D");
+    }
+    #[test]
+    fn alt_tab_off_is_native() {
+        // While a full-screen game exists the shell turns its switcher off:
+        // Alt+Tab must reach Windows exactly as pressed.
+        let off = On { alt_tab: false, ..ALL };
+        let v = run(&mut Machine::default(), &off, &[(ALT, true), (TAB, true), (TAB, false), (ALT, false)]);
+        assert!(v.iter().all(|v| *v == Verdict::default()));
     }
     #[test]
     fn everything_off_changes_nothing() {

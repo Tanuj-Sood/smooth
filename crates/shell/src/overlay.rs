@@ -303,7 +303,10 @@ impl Overlay {
         // minimising window can fly to it. Only while the bar is showing
         // on this screen; otherwise the registry for it is emptied and
         // Windows animates as it always has.
-        if st.cfg.bar.animate_from_icons && self.side.shows(Island::Apps) && !self.kept_off {
+        // Keep the registry even while the bar is kept off (a maximised
+        // window covering it): the minimise button must still fly the
+        // window to its icon's resting place, not the default spot.
+        if st.cfg.bar.animate_from_icons && self.side.shows(Island::Apps) {
             let rects = places
                 .iter()
                 .find(|p| p.0 == Island::Apps)
@@ -797,9 +800,14 @@ impl Overlay {
             let _ = s.glass.press(true, None).and_then(|_| s.glass.press(false, motion.bounce()));
         }
     }
-    /// For games: not even the thread at the edge stays.
+    /// For games: not even the thread at the edge stays. Both windows go:
+    /// the showing window is full-screen and topmost, and leaving it up
+    /// over an exclusive-full-screen game changing display mode can make
+    /// the game drop straight back to minimised. Coming back respects a
+    /// bar that is meant to be gone (full-screen video) on this screen.
     pub fn vanish(&self, gone: bool) {
         win::visible(self.input, !gone);
+        win::visible(self.show, !gone && self.side != Side::Gone);
     }
 
     /// Finish what was scheduled. Returns when to look again.
