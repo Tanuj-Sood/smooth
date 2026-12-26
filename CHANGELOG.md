@@ -27,6 +27,10 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Pinned apps start through their pinned shortcut itself, exactly as Explorer starts them, arguments and working
+  directory included. Apps whose shortcut is a stub launcher (it hops and nothing opens when started by name)
+  open properly again.
+
 - Win+V opens what you copied even when remembering copies is switched off; before, the key fell through to
   Windows, whose clipboard panel is tied to the hidden taskbar, and nothing opened. Win+M minimises everything,
   Win+Shift+M brings it back, and Win+N opens the home panel with notifications and calendar, for the same reason.

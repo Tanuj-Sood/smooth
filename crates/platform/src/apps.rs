@@ -305,16 +305,66 @@ pub fn launch(id: &str, admin: bool) -> bool {
     crate::util::debug_log(&format!("launch id={id} admin={admin} ok={ok}"));
     ok
 }
+/// The shortcut file that stands for this id, if one is pinned or in the
+/// Start menu. Launching the `.lnk` itself is what Explorer does, and it
+/// matters: Squirrel/Electron-style apps pin a stub (`Update.exe
+/// --processStart App.exe`) whose arguments and working directory are the
+/// whole launch. Starting the app by name through `shell:AppsFolder`
+/// instead runs the stub bare — the icon hops, the process exits or
+/// forwards to a hidden instance, and nothing opens.
+fn shortcut_file(id: &str) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = vec![];
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = PathBuf::from(appdata);
+        dirs.push(base.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
+        dirs.push(base.join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(programdata) = std::env::var_os("ProgramData") {
+        dirs.push(PathBuf::from(programdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    let mut stack = dirs;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                continue;
+            }
+            let file = path.to_string_lossy().into_owned();
+            let Ok(item) = (unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(&file), None) }) else { continue };
+            let aumid = prop(&item, &PKEY_AppUserModel_ID);
+            let target = prop(&item, &PKEY_Link_TargetParsingPath);
+            if aumid.eq_ignore_ascii_case(id) || target.eq_ignore_ascii_case(id) {
+                crate::util::debug_log(&format!("launch shortcut file={file} target={target} args={}", prop(&item, &PKEY_Link_Arguments)));
+                return Some(file);
+            }
+        }
+    }
+    None
+}
 fn launch_inner(id: &str, admin: bool) -> bool {
     if id.starts_with("steam:") {
         return crate::util::open(id);
     }
+    // Explorer launches the pinned shortcut itself; so do we, whenever one
+    // stands for this id. That preserves target, arguments and working
+    // directory exactly, for stub launchers and profile shortcuts alike.
+    if !id.contains('!') {
+        if let Some(file) = shortcut_file(id) {
+            if crate::util::run(&file, "", admin) {
+                return true;
+            }
+        }
+    }
     let direct = id.contains(":\\");
     if admin && !direct {
         // Only a real program can be started as administrator.
-        let target = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default();
+        let (target, args) = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| (prop(&i, &PKEY_Link_TargetParsingPath), prop(&i, &PKEY_Link_Arguments))).unwrap_or_default();
         if !target.is_empty() {
-            return crate::util::run(&target, "", true);
+            return crate::util::run(&target, &args, true);
         }
         return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
     }
