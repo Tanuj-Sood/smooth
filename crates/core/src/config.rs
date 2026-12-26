@@ -105,6 +105,24 @@ impl Island {
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
     }
+    /// The system readings. They belong together, on the same side of the pill.
+    pub fn system(self) -> bool {
+        matches!(self, Island::Disk | Island::Memory | Island::Cpu)
+    }
+}
+
+/// Where an island belongs when it is switched back on: beside its own kind,
+/// never simply at the far end of the bar. Switching Memory off and on used
+/// to exile it to the extreme right, away from Disk and Processor.
+pub fn insert_island(order: &mut Vec<Island>, island: Island) {
+    use Island::*;
+    const HOME: &[Island] = &[Disk, Memory, Cpu, Network, Status, Pill, Apps, Ai, Github, ScreenTime, Wallpaper, Custom];
+    if order.contains(&island) {
+        return;
+    }
+    let rank = |i: Island| HOME.iter().position(|h| *h == i).unwrap_or(HOME.len());
+    let at = order.iter().position(|i| rank(*i) > rank(island)).unwrap_or(order.len());
+    order.insert(at, island);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -142,6 +160,9 @@ pub struct General {
     /// Kept for old files. New versions are only looked for by hand, in Settings;
     /// this is always repaired to false so nothing is asked in the background.
     pub updates: bool,
+    /// Write step-aside/activation decisions to debug.log. Off by default;
+    /// only for diagnosing game/Alt+Tab trouble.
+    pub debug_log: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,6 +198,10 @@ pub struct Bar {
     /// Experiment: answer HSHELL_GETMINRECT with the bar icon's place so
     /// windows minimise to / restore from their icon. Off until proven.
     pub animate_from_icons: bool,
+    /// Show a voice pill while Discord is using the microphone. Off by default.
+    pub voice_pill: bool,
+    /// The current lyric line in the pill, when lyrics are on at all.
+    pub lyrics_line: bool,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
@@ -227,6 +252,15 @@ pub struct Alerts {
     /// Screenshots wait in the pill for a moment, to be dragged somewhere.
     pub shots: bool,
     pub muted: Vec<String>,
+}
+
+/// Whether the shell must let go of the keyboard: any full-screen window in
+/// front counts, whatever program it is. (The old rule only recognised Steam
+/// paths and D3D-fullscreen reports, so an Epic game kept the hook and ate
+/// Win+R / Win+D / Alt+Tab.) A full-screen video steps aside too: native
+/// Windows keys there are the right behaviour anyway.
+pub fn step_aside_for_game(enabled: bool, front_fullscreen: bool, covered: bool, d3d_fullscreen: bool) -> bool {
+    enabled && (front_fullscreen || covered && d3d_fullscreen)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -298,6 +332,7 @@ impl Default for General {
             week_starts_monday: true,
             welcomed: false,
             updates: false,
+            debug_log: false,
         }
     }
 }
@@ -329,6 +364,8 @@ impl Default for Bar {
             labels: true,
             mouse_battery: true,
             animate_from_icons: false,
+            voice_pill: false,
+            lyrics_line: true,
             pins: None,
             hidden_apps: vec![],
             icons: BTreeMap::new(),
@@ -425,6 +462,21 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
+        // Disk, Memory and Processor stay together on one side of the pill,
+        // whatever size the bar is and however an older file left them. A
+        // separated trio is gathered, in its usual order, where its first
+        // member already was; a trio that is together keeps the order it has.
+        let trio: Vec<Island> = self.bar.order.iter().copied().filter(|i| i.system()).collect();
+        if trio.len() > 1 {
+            let first = self.bar.order.iter().position(|i| i.system()).unwrap_or(0);
+            let together = self.bar.order[first..first + trio.len()].iter().all(|i| i.system());
+            if !together {
+                self.bar.order.retain(|i| !i.system());
+                for (n, i) in [Island::Disk, Island::Memory, Island::Cpu].into_iter().filter(|i| trio.contains(i)).enumerate() {
+                    self.bar.order.insert(first + n, i);
+                }
+            }
+        }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
         if !self.look.accent.is_empty() && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
@@ -478,6 +530,33 @@ mod tests {
             assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
         }
         assert_eq!(Config::parse("not toml ["), Config::default());
+    }
+    #[test]
+    fn any_fullscreen_window_gets_the_keyboard() {
+        // Epic/other-launcher game: full screen in front, no D3D report. Must step aside.
+        assert!(step_aside_for_game(true, true, true, false));
+        assert!(step_aside_for_game(true, false, true, true), "D3D fullscreen report");
+        assert!(!step_aside_for_game(true, false, false, false), "desktop");
+        assert!(!step_aside_for_game(true, false, false, true), "report alone, nothing covered");
+        assert!(!step_aside_for_game(false, true, true, true), "setting off");
+        assert!(!Config::default().general.debug_log);
+    }
+    #[test]
+    fn system_islands_stay_together_at_every_size() {
+        use Island::*;
+        // Memory exiled to the extreme right, as switching it off and on
+        // used to leave it: gathered back beside Disk and Processor.
+        for size in ["small", "normal", "large", "larger"] {
+            let c = Config::parse(&format!("[general]\nsize = \"{size}\"\n[bar]\norder = [\"disk\", \"cpu\", \"status\", \"pill\", \"apps\", \"ai\", \"memory\"]\n"));
+            assert_eq!(c.bar.order, [Disk, Memory, Cpu, Status, Pill, Apps, Ai], "size {size}");
+        }
+        // Switching Memory back on puts it with its own kind, not at the end.
+        let mut order = vec![Disk, Cpu, Status, Pill, Apps, Ai];
+        insert_island(&mut order, Memory);
+        assert_eq!(order, [Disk, Memory, Cpu, Status, Pill, Apps, Ai]);
+        // A trio already together keeps the order it was arranged in.
+        let c = Config::parse("[bar]\norder = [\"cpu\", \"memory\", \"disk\", \"status\", \"pill\", \"apps\"]\n");
+        assert_eq!(c.bar.order, [Cpu, Memory, Disk, Status, Pill, Apps]);
     }
     #[test]
     fn updates_are_manual_only() {

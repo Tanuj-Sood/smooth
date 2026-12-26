@@ -14,6 +14,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Optional diagnosis log (`debug_log` in config): off by default, and when
+/// off this is one atomic load — no file, no formatting, no idle cost.
+pub static DEBUG_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn debug_log(msg: &str) {
+    if !DEBUG_LOG.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    use std::io::Write;
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("debug.log")) {
+        let _ = writeln!(f, "{t} {msg}");
+    }
+}
+
 pub fn hwnd(h: isize) -> HWND {
     HWND(h as _)
 }

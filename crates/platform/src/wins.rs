@@ -171,11 +171,14 @@ pub fn pid(h: HWND) -> u32 {
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
-/// Whether bringing a window forward is worth another try: it exists, it is not the one in
-/// front, and what is in front is only us or the desktop — never a program the user chose
-/// instead in the meantime.
-fn retry_forward(target_alive: bool, target_front: bool, front_is_ours_or_desktop: bool, tries: u32) -> bool {
-    target_alive && !target_front && front_is_ours_or_desktop && tries < 4
+/// Whether bringing a window forward is worth another try. The window that
+/// was in front when the user chose the target may still be in front simply
+/// because the first request was dropped (a minimised full-screen game at
+/// another resolution, mid display-mode change) — that is the failure being
+/// retried, not a new choice. Only a *different* third window coming to the
+/// front means the user chose something else instead.
+fn retry_forward(target_alive: bool, target_front: bool, front: isize, front_at_start: isize, front_is_ours_or_desktop: bool, tries: u32) -> bool {
+    target_alive && !target_front && tries < 10 && (front_is_ours_or_desktop || front == front_at_start)
 }
 fn front_is_ours_or_desktop() -> bool {
     unsafe {
@@ -183,30 +186,40 @@ fn front_is_ours_or_desktop() -> bool {
         f.0.is_null() || pid(f) == GetCurrentProcessId() || matches!(class(f).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
     }
 }
+/// Newer activations cancel older retry loops, so two Alt+Tabs in a row never fight.
+static ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub fn activate(h: isize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gen = ACTIVATION.fetch_add(1, Relaxed) + 1;
+    let front_at_start = root_owner(foreground());
     let was_iconic = unsafe { IsIconic(hwnd(h)).as_bool() };
+    crate::util::debug_log(&format!("activate h={h} iconic={was_iconic} front_at_start={front_at_start}"));
     unsafe {
         let w = hwnd(h);
-        // Windows refuses this for programs that run as administrator, but lets us switch to them,
-        // which brings them back as well.
-        if was_iconic && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
-            crate::util::earn_foreground();
-            SwitchToThisWindow(w, true);
+        if was_iconic {
+            let _ = ShowWindowAsync(w, SW_RESTORE);
         }
     }
     front(h);
-    if !was_iconic {
-        return;
-    }
-    // A minimised fullscreen game at another resolution takes a moment to come back: the
+    // A fullscreen game at another resolution takes a moment to come back: the
     // display mode changes, the window is restored, and the first SetForegroundWindow is
-    // quietly dropped, so Alt+Tab into the game needed two or three tries. Keep asking for
-    // about a second, but only while nothing the user chose is in front instead.
+    // quietly dropped. That is true whether it was minimised or merely restored-but-not-
+    // in-front by an earlier click — gating the retry on `was_iconic` meant one bar-icon
+    // click could leave the game restored, unfocused and single-shot for every later
+    // Alt+Tab. So always verify the target actually came to the front, and keep asking
+    // for about two seconds until it is, the user picks something else, or a newer
+    // activation supersedes this one. Ordinary windows are in front at the first check
+    // and the thread ends there; nothing runs while idle.
     crate::util::thread("activate", move || {
-        for tries in 0..4u32 {
-            std::thread::sleep(Duration::from_millis(120 + u64::from(tries) * 120));
-            let target_front = root_owner(foreground()) == root_owner(h) && foreground() != 0;
-            if !retry_forward(exists(h), target_front, front_is_ours_or_desktop(), tries) {
+        for tries in 0..10u32 {
+            std::thread::sleep(Duration::from_millis(100 + u64::from(tries) * 60));
+            if ACTIVATION.load(Relaxed) != gen {
+                return;
+            }
+            let front_now = foreground();
+            let target_front = front_now != 0 && root_owner(front_now) == root_owner(h);
+            crate::util::debug_log(&format!("activate retry {tries} h={h} front={front_now} target_front={target_front}"));
+            if !retry_forward(exists(h), target_front, root_owner(front_now), front_at_start, front_is_ours_or_desktop(), tries) {
                 return;
             }
             unsafe {
@@ -214,12 +227,17 @@ pub fn activate(h: isize) {
                 if IsIconic(w).as_bool() {
                     let _ = ShowWindowAsync(w, SW_RESTORE);
                 }
-                crate::util::earn_foreground();
-                SwitchToThisWindow(w, true);
+                let _ = BringWindowToTop(w);
             }
             front(h);
         }
     });
+}
+/// Minimise a window (Win+D). Async, so a busy program cannot stall the shell.
+pub fn minimise(h: isize) {
+    unsafe {
+        let _ = ShowWindowAsync(hwnd(h), SW_MINIMIZE);
+    }
 }
 /// Give it the keyboard, whatever state it is in.
 pub fn front(h: isize) {
@@ -435,6 +453,37 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
         q.left < r && q.right > l && q.top < b && q.bottom > t
     }
 }
+fn covers(r: RECT, screen: RECT) -> bool {
+    r.left <= screen.left && r.top <= screen.top && r.right >= screen.right && r.bottom >= screen.bottom
+}
+/// Whether a window's restored place covers its whole monitor. A minimised
+/// full-screen game reports its iconic position as its current rectangle, so
+/// `fullscreen` cannot see it; its placement still remembers covering the
+/// screen. Such windows must not be given a minimise/restore flight path:
+/// the display-mode change is delicate enough without an animation target.
+pub fn fullscreen_when_restored(h: isize) -> bool {
+    unsafe {
+        let w = hwnd(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() {
+            return false;
+        }
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(w, &mut p).is_err() {
+            return false;
+        }
+        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut i).as_bool() && covers(p.rcNormalPosition, i.rcMonitor) {
+            return true;
+        }
+        // A game at a smaller resolution than the desktop does not cover the
+        // monitor on paper, but its window still has no frame: a popup with
+        // neither caption nor sizing border is a full-screen surface, not an
+        // ordinary window to fly to an icon.
+        let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
+        style.contains(WS_POPUP) && !style.contains(WS_CAPTION) && !style.contains(WS_THICKFRAME)
+    }
+}
 /// Windows itself says a full-screen game is running.
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
@@ -566,11 +615,24 @@ mod tests {
 
     #[test]
     fn forward_retries_only_while_nothing_else_was_chosen() {
-        assert!(retry_forward(true, false, true, 0));
-        assert!(!retry_forward(true, true, true, 0), "already in front");
-        assert!(!retry_forward(true, false, false, 0), "the user went somewhere else");
-        assert!(!retry_forward(false, false, true, 0), "gone");
-        assert!(!retry_forward(true, false, true, 4), "bounded");
+        // Front is still the app the user Alt+Tabbed from: the request was dropped, keep asking.
+        assert!(retry_forward(true, false, 20, 20, false, 0));
+        assert!(retry_forward(true, false, 0, 20, true, 0), "desktop/ours in front");
+        assert!(!retry_forward(true, true, 30, 20, false, 0), "already in front");
+        assert!(!retry_forward(true, false, 40, 20, false, 0), "the user went somewhere else");
+        assert!(!retry_forward(false, false, 20, 20, false, 0), "gone");
+        assert!(!retry_forward(true, false, 20, 20, false, 10), "bounded");
+        // Bar-icon click: front at start is our own bar, the game was restored
+        // but not brought forward, so the bar/desktop is still in front.
+        assert!(retry_forward(true, false, 0, 99, true, 3), "restored game, bar still in front");
+    }
+    #[test]
+    fn restored_place_covering_the_screen_is_full_screen() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        assert!(covers(screen, screen));
+        assert!(covers(RECT { left: -8, top: -8, right: 2568, bottom: 1608 }, screen));
+        assert!(!covers(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, screen), "a smaller game resolution restored");
+        assert!(!covers(RECT { left: 100, top: 100, right: 1200, bottom: 900 }, screen));
     }
     #[test]
     fn borderless_maximised_windows_are_not_full_screen() {

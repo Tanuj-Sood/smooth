@@ -176,6 +176,8 @@ pub struct App {
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
+    /// Windows Win+D minimised, to bring back on the next Win+D.
+    desktop_hidden: Vec<isize>,
     visible: bool,
     listening: bool,
     used: (String, i64),
@@ -274,6 +276,7 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            desktop_hidden: vec![],
             visible: true,
             listening: false,
             used: (String::new(), util::now()),
@@ -1188,6 +1191,7 @@ impl App {
     pub fn take_over(&mut self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
+        util::DEBUG_LOG.store(g.debug_log, Relaxed);
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -1304,6 +1308,21 @@ impl App {
         }
     }
 
+    /// Win+D: minimise everything, or bring back what Win+D minimised.
+    pub fn show_desktop(&mut self) {
+        self.close(false);
+        let back: Vec<isize> = self.desktop_hidden.drain(..).filter(|h| wins::exists(*h)).collect();
+        if !back.is_empty() {
+            for h in back {
+                wins::activate(h);
+            }
+            return;
+        }
+        self.desktop_hidden = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
+        for h in self.desktop_hidden.clone() {
+            wins::minimise(h);
+        }
+    }
     /// Step aside on screens where something covers everything; let go of the keys during games.
     pub fn look_around(&mut self) {
         let front = wins::foreground();
@@ -1320,12 +1339,13 @@ impl App {
                 covered.push(s.m.id);
             }
         }
-        let game = self.st.cfg.games.step_aside && !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase()));
-            wins::fullscreen(front).is_some() && known || wins::game_running()
-        };
+        // Any full-screen window in front gets the keyboard entirely: native
+        // Alt+Tab, Win+R, Win+D. Recognising only Steam/D3D games left the hook
+        // on inside other games and ate those keys.
+        let front_full = wins::fullscreen(front).is_some();
+        let game = smooth_core::config::step_aside_for_game(self.st.cfg.games.step_aside, front_full, !covered.is_empty(), wins::game_running());
         if game != self.game {
+            util::debug_log(&format!("step_aside game={game} front={front} front_fullscreen={front_full} covered={covered:?}"));
             self.game = game;
             if game {
                 self.close(false);

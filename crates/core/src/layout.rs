@@ -118,6 +118,17 @@ mod tests {
         }
     }
     #[test]
+    fn the_system_trio_stays_grouped_left_of_the_pill_at_every_size() {
+        // Default order, at the widths Small/Normal/Large give a 2560px
+        // screen at 125%: the row only recentres, it never reorders.
+        let items = [it('d', 140.0), it('m', 150.0), it('c', 140.0), it('s', 260.0), it('p', 220.0), it('a', 500.0), it('i', 100.0)];
+        for width in [2327.0, 2048.0, 1796.0, 1575.0] {
+            let p = row(&items, width, 8.0);
+            assert_eq!(p.iter().map(|p| p.kind).collect::<String>(), "dmcspai", "width {width}");
+            assert!(even(&p) && p[2].x + p[2].w < p[4].x, "trio left of the pill at {width}");
+        }
+    }
+    #[test]
     fn neighbours_step_back_from_the_one_that_grows() {
         let r = row(&[it('s', 200.0), it('p', 200.0), it('a', 300.0)], 1200.0, 8.0);
         let p = grow(&r, 'p', 400.0, 0.5, 1200.0, 8.0, 8.0);
