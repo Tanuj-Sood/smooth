@@ -24,6 +24,14 @@ pub enum Key {
     Desktop,
     /// Win+V: what was copied.
     Clips,
+    /// Win+M: minimise everything. Explorer owns this and does nothing with
+    /// its taskbar hidden, so it is ours, like Win+D.
+    MinimiseAll,
+    /// Win+Shift+M: bring back what Win+M minimised.
+    RestoreAll,
+    /// Win+N: notifications and calendar. Explorer's panel is tied to its
+    /// hidden taskbar clock, so this opens the home panel instead.
+    Notifications,
     /// Alt+Tab pressed; true goes backwards.
     Switch(bool),
     /// Alt released: go to the chosen window.
@@ -208,6 +216,9 @@ impl Machine {
                     // Explorer answers Win+D itself, but with its taskbar hidden it does
                     // nothing, so this one is ours too. Win+Shift+D stays with Windows.
                     0x44 if !self.shift => Some(Key::Desktop),
+                    0x4D if !self.shift => Some(Key::MinimiseAll),
+                    0x4D if self.shift => Some(Key::RestoreAll),
+                    0x4E if !self.shift => Some(Key::Notifications),
                     _ => None,
                 };
                 if let Some(k) = k {
@@ -447,6 +458,72 @@ mod tests {
         run(&mut m, &ALL, &[(LWIN, true), (0x4C, true)]);
         m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
         assert_eq!(m.step(0x41, true, &ALL), Verdict::default(), "just the letter a");
+    }
+    #[test]
+    fn every_windows_shortcut_is_ours_or_windows() {
+        // Ours: the ones Explorer answers from its hidden taskbar, plus our panels.
+        for (vk, shift, key) in [
+            (0x56, false, Key::Clips),
+            (0x41, false, Key::Quick),
+            (0x42, false, Key::Tray),
+            (0x53, false, Key::Search),
+            (0x51, false, Key::Search),
+            (0x52, false, Key::Run),
+            (0x44, false, Key::Desktop),
+            (0x4D, false, Key::MinimiseAll),
+            (0x4D, true, Key::RestoreAll),
+            (0x4E, false, Key::Notifications),
+        ] {
+            let mut keys = vec![(LWIN, true)];
+            if shift {
+                keys.push((VK_LSHIFT.0, true));
+            }
+            keys.push((vk, true));
+            let v = run(&mut Machine::default(), &ALL, &keys);
+            assert_eq!(v.last().unwrap().key, Some(key), "vk {vk:#x} shift {shift}");
+            assert!(v.last().unwrap().swallow);
+        }
+        // Windows': shell-service shortcuts keep working with the taskbar hidden
+        // (Explorer window, Settings, lock, screenshot, task view, snap, emoji,
+        // voice, game bar, Win+X menu, accessibility, cast, widgets, snap
+        // layouts, feedback, display, input switch, HDR) and must pass through
+        // untouched, with no Start afterwards.
+        for (vk, shift) in [
+            (0x45, false),
+            (0x49, false),
+            (0x4C, false),
+            (0x53, true),
+            (TAB, false),
+            (VK_LEFT.0, false),
+            (VK_RIGHT.0, false),
+            (VK_UP.0, false),
+            (VK_DOWN.0, false),
+            (VK_SPACE.0, false),
+            (0xBE, false),
+            (0x48, false),
+            (0x47, false),
+            (0x58, false),
+            (0x55, false),
+            (0x4B, false),
+            (0x57, false),
+            (0x5A, false),
+            (0x46, false),
+            (0x50, false),
+            (0x54, false),
+            (0x43, false),
+            (VK_HOME.0, false),
+        ] {
+            let mut keys = vec![(LWIN, true)];
+            if shift {
+                keys.push((VK_LSHIFT.0, true));
+            }
+            keys.extend([(vk, true), (vk, false)]);
+            if shift {
+                keys.push((VK_LSHIFT.0, false));
+            }
+            keys.push((LWIN, false));
+            assert!(run(&mut Machine::default(), &ALL, &keys).iter().all(|v| *v == Verdict::default()), "vk {vk:#x} shift {shift} stays with Windows");
+        }
     }
     #[test]
     fn everything_off_changes_nothing() {

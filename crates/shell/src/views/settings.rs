@@ -239,7 +239,7 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
             l.toggle(tr("Animate from bar icons"), tr("Experiment: windows minimise to and restore from their bar icon"), cfg.bar.animate_from_icons, |c| c.bar.animate_from_icons ^= true);
-            l.toggle(tr("Voice pill"), tr("While Discord is using the microphone, the pill says so and a click mutes it"), cfg.bar.voice_pill, |c| c.bar.voice_pill ^= true);
+            l.toggle(tr("Voice pill"), tr("While you are in a Discord voice call, muted or not, the pill says so and a click mutes the microphone"), cfg.bar.voice_pill, |c| c.bar.voice_pill ^= true);
             l.toggle(tr("Lyrics line in the bar"), tr("The current line in the pill, when lyrics are on"), cfg.bar.lyrics_line, |c| c.bar.lyrics_line ^= true);
             l.toggle(tr("Mouse battery"), tr("A wireless mouse's charge beside the laptop's, asked of its dongle every few minutes"), cfg.bar.mouse_battery, |c| c.bar.mouse_battery ^= true);
             l.section(tr("Islands"));

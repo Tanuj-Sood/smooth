@@ -16,6 +16,7 @@ use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -196,7 +197,7 @@ fn restore(h: isize) {
 /// retried, not a new choice. Only a *different* third window coming to the
 /// front means the user chose something else instead.
 fn retry_forward(target_alive: bool, target_front: bool, front: isize, front_at_start: isize, front_is_ours_or_desktop: bool, tries: u32) -> bool {
-    target_alive && !target_front && tries < 10 && (front_is_ours_or_desktop || front == front_at_start)
+    target_alive && !target_front && tries < 24 && (front_is_ours_or_desktop || front == front_at_start)
 }
 fn front_is_ours_or_desktop() -> bool {
     unsafe {
@@ -222,18 +223,26 @@ pub fn activate(h: isize) {
     // in-front by an earlier click — gating the retry on `was_iconic` meant one bar-icon
     // click could leave the game restored, unfocused and single-shot for every later
     // Alt+Tab. So always verify the target actually came to the front, and keep asking
-    // for about two seconds until it is, the user picks something else, or a newer
+    // for about six seconds until it is, the user picks something else, or a newer
     // activation supersedes this one. Ordinary windows are in front at the first check
     // and the thread ends there; nothing runs while idle.
     crate::util::thread("activate", move || {
-        for tries in 0..10u32 {
-            std::thread::sleep(Duration::from_millis(100 + u64::from(tries) * 60));
+        let began = Instant::now();
+        for tries in 0..24u32 {
+            // Fast at first for ordinary windows; patient for a game whose
+            // display mode is still changing. About six seconds in all.
+            std::thread::sleep(Duration::from_millis(if tries < 6 { 80 + u64::from(tries) * 40 } else { 300 }));
             if ACTIVATION.load(Relaxed) != gen {
                 return;
             }
             let front_now = foreground();
             let target_front = front_now != 0 && root_owner(front_now) == root_owner(h);
-            crate::util::debug_log(&format!("activate retry {tries} h={h} front={front_now} target_front={target_front}"));
+            crate::util::debug_log(&format!(
+                "activate retry {tries} at={}ms h={h} front={front_now} target_front={target_front} iconic={} fullscreen={}",
+                began.elapsed().as_millis(),
+                unsafe { IsIconic(hwnd(h)).as_bool() },
+                fullscreen(h).is_some() || fullscreen_when_restored(h)
+            ));
             if !retry_forward(exists(h), target_front, root_owner(front_now), front_at_start, front_is_ours_or_desktop(), tries) {
                 return;
             }
@@ -244,6 +253,12 @@ pub fn activate(h: isize) {
                     // window refusing us, whatever the first call reported.
                     // Switching is the way Windows lets us bring it back.
                     restore(h);
+                    crate::util::earn_foreground();
+                    SwitchToThisWindow(w, true);
+                } else if fullscreen(h).is_some() || fullscreen_when_restored(h) {
+                    // A full-screen game mid mode-change ignores ordinary
+                    // foreground requests; switching is what the taskbar and
+                    // Alt+Tab of Windows themselves do, and it lands.
                     crate::util::earn_foreground();
                     SwitchToThisWindow(w, true);
                 } else {
@@ -261,11 +276,38 @@ pub fn minimise(h: isize) {
     }
 }
 /// Give it the keyboard, whatever state it is in.
+///
+/// A plain `SetForegroundWindow` from here is often refused: the foreground
+/// lock only lets the process that already has the keyboard hand it over,
+/// and after Alt+Tab from Discord or a click on our own bar that is not us.
+/// A full-screen game changing the display mode (2560x1600 desktop,
+/// 2560x1440 game) drops the request on top of that. Attaching to the
+/// foreground and target threads' input queues is the documented way to
+/// share their foreground rights for the moment of the switch; the empty
+/// mouse input first is what earns the right to ask at all.
 pub fn front(h: isize) {
     crate::util::earn_foreground();
     unsafe {
-        // Bring its open dialog, if there is one.
-        let _ = SetForegroundWindow(GetLastActivePopup(hwnd(h)));
+        let w = hwnd(h);
+        let popup = GetLastActivePopup(w);
+        let target = if popup.0.is_null() { w } else { popup };
+        let mut target_pid = 0;
+        let target_thread = GetWindowThreadProcessId(target, Some(&mut target_pid));
+        let _ = AllowSetForegroundWindow(target_pid);
+        let me = GetCurrentThreadId();
+        let front_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attached_front = front_thread != 0 && front_thread != me && AttachThreadInput(me, front_thread, true).as_bool();
+        let attached_target = target_thread != 0 && target_thread != me && target_thread != front_thread && AttachThreadInput(me, target_thread, true).as_bool();
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        let _ = SetActiveWindow(target);
+        let _ = SetFocus(Some(target));
+        if attached_target {
+            let _ = AttachThreadInput(me, target_thread, false);
+        }
+        if attached_front {
+            let _ = AttachThreadInput(me, front_thread, false);
+        }
     }
 }
 
@@ -642,7 +684,8 @@ mod tests {
         assert!(!retry_forward(true, true, 30, 20, false, 0), "already in front");
         assert!(!retry_forward(true, false, 40, 20, false, 0), "the user went somewhere else");
         assert!(!retry_forward(false, false, 20, 20, false, 0), "gone");
-        assert!(!retry_forward(true, false, 20, 20, false, 10), "bounded");
+        assert!(!retry_forward(true, false, 20, 20, false, 24), "bounded");
+        assert!(retry_forward(true, false, 20, 20, false, 23), "a mode change can take seconds");
         // Bar-icon click: front at start is our own bar, the game was restored
         // but not brought forward, so the bar/desktop is still in front.
         assert!(retry_forward(true, false, 0, 99, true, 3), "restored game, bar still in front");

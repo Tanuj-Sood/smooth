@@ -7,9 +7,9 @@ those who use Smooth: what they will notice, in plain words.
 
 ### New
 
-- Experiment: a voice pill while Discord is using the microphone (Settings, Bar, Voice pill, off by default). It says
-  whether the microphone is live or muted, and a click mutes it. Who is speaking is not shown: Discord only tells
-  registered apps the user has authorised.
+- Experiment: a voice pill while you are in a Discord voice call, muted or not (Settings, Bar, Voice pill, off by
+  default). It says whether the microphone is live or muted, and a click mutes it. Who is speaking is not shown:
+  Discord only tells registered apps the user has authorised.
 - The pill's cover art wears a ring showing how far through the track it is, and the lyric line in the bar has its
   own switch (Settings, Bar).
 - Quick settings gains microphone mute, a camera switch and a power-mode tile that steps Efficiency, Balanced,
@@ -26,6 +26,13 @@ those who use Smooth: what they will notice, in plain words.
 - Search understands `focus 25` and unit conversions such as `10 km to miles`.
 
 ### Fixed
+
+- Win+V opens what you copied even when remembering copies is switched off; before, the key fell through to
+  Windows, whose clipboard panel is tied to the hidden taskbar, and nothing opened. Win+M minimises everything,
+  Win+Shift+M brings it back, and Win+N opens the home panel with notifications and calendar, for the same reason.
+- Returning to a full-screen game at another resolution (a 2560x1440 game on a 2560x1600 screen) lands first try
+  from Alt+Tab and from the bar icon alike: the switch now borrows the foreground rights of the window in front,
+  switches the way Windows itself does, and keeps asking while the display mode settles.
 
 - Minimised windows that run as administrator (Task Manager among them) come back from the bar again, and apps hidden
   to the tray or packaged as Store apps open from their bar icon instead of doing nothing.

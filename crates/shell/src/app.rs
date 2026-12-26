@@ -1195,9 +1195,12 @@ impl App {
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
-        // The list of Windows does the job when ours has nothing to show.
-        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
+        // Win+V is ours whenever its key is on. Gating it on the recording
+        // toggle left it dead when recording was off: the key passed to
+        // Windows, whose clipboard panel is tied to the hidden taskbar.
+        let clips = g.clips_key;
         keys::CLIPS.store(on && clips, Relaxed);
+        let _ = self.to.audio.send(audio::Cmd::WatchVoice(on && self.st.cfg.bar.voice_pill));
         if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips) {
             keys::start(self.link.post(Msg::Key));
         } else {
@@ -1310,17 +1313,27 @@ impl App {
 
     /// Win+D: minimise everything, or bring back what Win+D minimised.
     pub fn show_desktop(&mut self) {
-        self.close(false);
-        let back: Vec<isize> = self.desktop_hidden.drain(..).filter(|h| wins::exists(*h)).collect();
-        if !back.is_empty() {
-            for h in back {
-                wins::activate(h);
-            }
-            return;
+        if !self.desktop_hidden.is_empty() {
+            self.restore_all();
+        } else {
+            self.minimise_all();
         }
-        self.desktop_hidden = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
+    }
+    /// Win+M: minimise everything, remembering what was up.
+    pub fn minimise_all(&mut self) {
+        self.close(false);
+        if self.desktop_hidden.is_empty() {
+            self.desktop_hidden = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
+        }
         for h in self.desktop_hidden.clone() {
             wins::minimise(h);
+        }
+    }
+    /// Win+Shift+M, or Win+D again: bring back what was minimised.
+    pub fn restore_all(&mut self) {
+        self.close(false);
+        for h in self.desktop_hidden.drain(..).filter(|h| wins::exists(*h)) {
+            wins::activate(h);
         }
     }
     /// Step aside on screens where something covers everything; let go of the keys during games.
@@ -1885,7 +1898,7 @@ impl App {
         }
         let g = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
+            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key, c.bar.reserve_space, c.bar.hide, c.bar.voice_pill)
         };
         if g(&was) != g(&now) {
             self.take_over();

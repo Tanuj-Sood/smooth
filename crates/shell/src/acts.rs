@@ -118,6 +118,15 @@ impl App {
                 }
             }
             Act::Window(h) => {
+                // Clicking a window in the Alt+Tab switcher must end the
+                // switcher first. Leaving it open meant releasing Alt fired
+                // SwitchDone and activated the keyboard selection on top of
+                // the click — two activations fighting, which a full-screen
+                // game changing display mode lost for several tries after.
+                if self.panel() == Some(&What::Switcher) {
+                    util::debug_log(&format!("switcher click h={h}"));
+                    self.end_switch();
+                }
                 self.close(false);
                 wins::activate(h);
             }

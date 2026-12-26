@@ -36,6 +36,9 @@ pub struct Sound {
     pub device: String,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
+    /// Discord holds an audio session open, as it does for a whole voice
+    /// call — muted included, when the microphone consent store says no.
+    pub discord_voice: bool,
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -50,6 +53,8 @@ pub enum Cmd {
     SessionMute(String, bool),
     /// Keep the per-app list fresh; only while someone is looking at it.
     Watch(bool),
+    /// Keep an eye on Discord's audio sessions; only while the voice pill is on.
+    WatchVoice(bool),
 }
 
 #[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
@@ -150,6 +155,17 @@ fn sessions(d: &IMMDevice) -> Vec<Session> {
     out
 }
 
+/// Is a Discord audio session active on this endpoint?
+fn discord_active(d: &IMMDevice) -> bool {
+    sessions(d).iter().any(|s| s.playing && smooth_core::lyrics::is_discord(&s.exe))
+}
+/// Discord in a voice call, by its sessions on the communications and
+/// multimedia endpoints, render and capture. Muted still counts: the
+/// render session stays open for the channel even when capture is released.
+fn discord_voice(e: &IMMDeviceEnumerator) -> bool {
+    [(eRender, eCommunications), (eRender, eMultimedia), (eCapture, eCommunications)].iter().any(|(flow, role)| unsafe { e.GetDefaultAudioEndpoint(*flow, *role) }.is_ok_and(|d| discord_active(&d)))
+}
+
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
@@ -162,6 +178,10 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
         let mut watch = false;
+        let mut watch_voice = false;
+        let mut voice = smooth_core::voice::Voice::default();
+        let started = std::time::Instant::now();
+        let mut voice_raw = false;
         let mut next = Cmd::Refresh;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
@@ -219,6 +239,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     }
                 }
                 Cmd::Watch(w) => watch = *w,
+                Cmd::WatchVoice(w) => watch_voice = *w,
                 _ => {}
             }
             if matches!(next, Cmd::ToggleMicMute) {
@@ -236,6 +257,20 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 .and_then(|v| v.GetMute().ok())
                 .map(|m| m.as_bool());
             let mut now = Sound { device: id, mic_muted, devices: devices(&e).unwrap_or_default(), ..Default::default() };
+            if watch_voice {
+                let raw = discord_voice(&e);
+                if raw != voice_raw {
+                    voice_raw = raw;
+                    crate::util::debug_log(&format!("voice raw discord_session_active={raw}"));
+                }
+                now.discord_voice = voice.see(raw, started.elapsed().as_secs());
+                if now.discord_voice != last.discord_voice {
+                    crate::util::debug_log(&format!("voice settled in_call={}", now.discord_voice));
+                }
+            } else {
+                voice = smooth_core::voice::Voice::default();
+                voice_raw = false;
+            }
             if let Some((d, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
@@ -249,7 +284,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             }
             next = match kept.take() {
                 Some(c) => c,
-                None => match if watch { rx.recv_timeout(Duration::from_millis(900)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
+                None => match if watch || watch_voice { rx.recv_timeout(Duration::from_millis(if watch { 900 } else { 1000 })) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
                     Ok(c) => c,
                     Err(RecvTimeoutError::Timeout) => Cmd::Refresh,
                     Err(_) => break,

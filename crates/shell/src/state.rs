@@ -644,7 +644,7 @@ impl State {
     /// is Discord's to tell, and it only tells registered apps the user has
     /// authorised, so the pill says the honest part: in call, mic live or muted.
     pub fn voice(&self) -> bool {
-        self.cfg.bar.voice_pill && self.in_use.microphone.iter().any(|p| smooth_core::lyrics::is_discord(p))
+        self.cfg.bar.voice_pill && (self.sound.discord_voice || self.in_use.microphone.iter().any(|p| smooth_core::lyrics::is_discord(p)))
     }
     pub fn lyric(&self) -> Option<&str> {
         if !self.cfg.home.lyrics {
