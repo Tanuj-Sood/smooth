@@ -156,6 +156,13 @@ impl Lister {
     }
 }
 
+/// A visible taskbar window belonging to this app id, if one exists.
+/// Used to verify a launch actually showed something: a packaged or
+/// single-instance app can accept activation, return success, and still
+/// never put a window on screen.
+pub fn window_for_aumid(aumid: &str) -> Option<isize> {
+    Lister::default().list().into_iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid)).map(|w| w.hwnd)
+}
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }

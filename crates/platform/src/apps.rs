@@ -355,13 +355,14 @@ fn launch_inner(id: &str, admin: bool) -> bool {
         return crate::util::open(id);
     }
     // Explorer launches the pinned shortcut itself; so do we, whenever one
-    // stands for this id. That preserves target, arguments and working
-    // directory exactly, for stub launchers and profile shortcuts alike.
-    if !id.contains('!') {
-        if let Some(file) = shortcut_file(id) {
-            if crate::util::run(&file, "", admin) {
-                return true;
-            }
+    // stands for this id — packaged apps included: their pin is a shortcut
+    // carrying the app id, and launching it is the signal a tray-hidden
+    // single instance answers. That preserves target, arguments and
+    // working directory exactly, for stub launchers and profile shortcuts
+    // alike. A packaged launch is only believed once a window shows.
+    if let Some(file) = shortcut_file(id) {
+        if attempt(id, "shortcut", || crate::util::run(&file, "", admin)) {
+            return true;
         }
     }
     let direct = id.contains(":\\");
@@ -380,21 +381,58 @@ fn launch_inner(id: &str, admin: bool) -> bool {
     // the same door the Start menu uses; `shell:AppsFolder` alone leaves
     // some of them (and single-instance apps hidden to the tray, which a
     // fresh start is meant to signal back into view) unopened.
-    if id.contains('!') && activate_packaged(id) {
+    if id.contains('!') && attempt(id, "activate", || activate_packaged(id)) {
         return true;
     }
-    if crate::util::run(&format!("shell:AppsFolder\\{id}"), "", admin) {
+    if attempt(id, "appsfolder", || crate::util::run(&format!("shell:AppsFolder\\{id}"), "", admin)) {
         return true;
     }
-    // The name did not start anything: try the program behind it, then the
-    // name itself, before giving up silently.
+    // The name did not start anything visible: try the program behind it,
+    // then the name itself, before giving up silently.
     let target = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default();
-    (!target.is_empty() && crate::util::run(&target, "", admin)) || crate::util::open(id)
+    if !target.is_empty() && attempt(id, "target", || crate::util::run(&target, "", admin)) {
+        return true;
+    }
+    attempt(id, "open", || crate::util::open(id))
+}
+/// One launch attempt. For a packaged app, success from the call is not
+/// enough — activation can return ok while a tray-hidden single instance
+/// shows nothing — so wait briefly for a visible window of that app id
+/// before believing it, and let the caller fall through to the next door.
+/// Desktop apps keep the old trust-the-call behaviour: their window may
+/// legitimately carry no app id to check against.
+fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
+    let called = go();
+    if !id.contains('!') {
+        crate::util::debug_log(&format!("launch attempt {how} id={id} called={called}"));
+        return called;
+    }
+    let mut window = None;
+    if called {
+        for _ in 0..12 {
+            window = crate::wins::window_for_aumid(id);
+            if window.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    crate::util::debug_log(&format!("launch attempt {how} id={id} called={called} window={window:?}"));
+    called && window.is_some()
 }
 fn activate_packaged(id: &str) -> bool {
     unsafe {
         let Ok(m) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) else { return false };
-        m.ActivateApplication(&HSTRING::from(id), w!(""), ACTIVATEOPTIONS(0)).is_ok()
+        match m.ActivateApplication(&HSTRING::from(id), w!(""), ACTIVATEOPTIONS(0)) {
+            Ok(pid) => {
+                crate::util::debug_log(&format!("launch activate id={id} pid={pid}"));
+                true
+            }
+            Err(e) => {
+                crate::util::debug_log(&format!("launch activate id={id} error={e}"));
+                false
+            }
+        }
     }
 }
 

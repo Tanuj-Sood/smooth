@@ -7,6 +7,10 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Launching a packaged app from the bar or search now believes it only once a window actually shows. The
+  pinned shortcut is tried first, as Explorer does, then activation, the Apps folder and the program behind
+  the name, each checked for a visible window before the next is tried — a tray-hidden single-instance app
+  that accepted activation but showed nothing no longer leaves the click doing nothing.
 - Returning to a full-screen game at a different resolution no longer drops back to minimised about a second
   later: the display-mode change no longer triggers an overlay rebuild over the game, step-aside holds through
   the nobody-in-front moment, and nothing periodic touches windows, the taskbar or the keyboard hook while a
