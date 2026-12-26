@@ -337,7 +337,12 @@ fn shortcut_file(id: &str) -> Option<String> {
             let Ok(item) = (unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(&file), None) }) else { continue };
             let aumid = prop(&item, &PKEY_AppUserModel_ID);
             let target = prop(&item, &PKEY_Link_TargetParsingPath);
-            if aumid.eq_ignore_ascii_case(id) || target.eq_ignore_ascii_case(id) {
+            // Search results name a desktop app by its AppsFolder id, which
+            // can be the shortcut's own relative path; pins name it by app
+            // id or target. Match all three spellings of the same app.
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let id_stem = id.rsplit(['\\', '/']).next().unwrap_or(id).trim_end_matches(".lnk");
+            if aumid.eq_ignore_ascii_case(id) || target.eq_ignore_ascii_case(id) || stem.eq_ignore_ascii_case(id_stem) {
                 crate::util::debug_log(&format!("launch shortcut file={file} target={target} args={}", prop(&item, &PKEY_Link_Arguments)));
                 return Some(file);
             }
