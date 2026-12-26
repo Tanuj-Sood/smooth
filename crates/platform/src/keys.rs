@@ -49,6 +49,16 @@ pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
+/// Ask the hook thread to forget every modifier it thinks is held.
+static RESET: AtomicBool = AtomicBool::new(false);
+/// Forget held Win/Alt/Shift and any half-finished switch. Called whenever
+/// a full-screen game appears or goes, and after switching to one: a
+/// release that went to the game must never leave Alt or Win logically
+/// stuck, eating every shortcut after.
+pub fn reset() {
+    SWITCHING.store(false, Relaxed);
+    RESET.store(true, Relaxed);
+}
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +113,9 @@ struct Held {
 }
 
 impl Machine {
+    fn reset(&mut self) {
+        *self = Machine::default();
+    }
     /// Some releases never arrive: after Win+L they go to the lock screen, and a program
     /// running as administrator keeps its keys to itself. Without this the letters typed next
     /// would be taken for shortcuts.
@@ -273,6 +286,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     let v = VIRTUAL_KEY(k.vkCode as u16);
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
+                    }
+                    if RESET.swap(false, Relaxed) {
+                        m.reset();
                     }
                     m.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
                     if on.switching && !m.alt && !held(VK_MENU) {
@@ -524,6 +540,25 @@ mod tests {
             keys.push((LWIN, false));
             assert!(run(&mut Machine::default(), &ALL, &keys).iter().all(|v| *v == Verdict::default()), "vk {vk:#x} shift {shift} stays with Windows");
         }
+    }
+    #[test]
+    fn reset_forgets_stuck_modifiers() {
+        let mut m = Machine::default();
+        // Alt and Win held, Tab eaten by the switcher, then the game took
+        // the releases: without a reset every key after is a shortcut.
+        run(&mut m, &ALL, &[(ALT, true), (TAB, true), (LWIN, true)]);
+        m.reset();
+        assert_eq!(m.step(TAB, true, &ALL), Verdict::default(), "plain Tab again");
+        assert_eq!(m.step(0x56, true, &ALL), Verdict::default(), "plain V, not Win+V");
+        assert_eq!(m.step(0x44, true, &ALL), Verdict::default(), "plain D, not Win+D");
+    }
+    #[test]
+    fn alt_tab_off_is_native() {
+        // While a full-screen game exists the shell turns its switcher off:
+        // Alt+Tab must reach Windows exactly as pressed.
+        let off = On { alt_tab: false, ..ALL };
+        let v = run(&mut Machine::default(), &off, &[(ALT, true), (TAB, true), (TAB, false), (ALT, false)]);
+        assert!(v.iter().all(|v| *v == Verdict::default()));
     }
     #[test]
     fn everything_off_changes_nothing() {

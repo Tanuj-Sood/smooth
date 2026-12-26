@@ -176,6 +176,8 @@ pub struct App {
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
+    /// A full-screen game exists, even minimised: Alt+Tab stays native.
+    pub game_present: bool,
     /// Windows Win+D minimised, to bring back on the next Win+D.
     desktop_hidden: Vec<isize>,
     visible: bool,
@@ -276,6 +278,7 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            game_present: false,
             desktop_hidden: vec![],
             visible: true,
             listening: false,
@@ -1193,7 +1196,7 @@ impl App {
         let on = !self.run.trial;
         util::DEBUG_LOG.store(g.debug_log, Relaxed);
         keys::WIN.store(on && g.win_key, Relaxed);
-        keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
+        keys::ALT_TAB.store(on && g.alt_tab && !self.game_present, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // Win+V is ours whenever its key is on. Gating it on the recording
         // toggle left it dead when recording was off: the key passed to
@@ -1355,11 +1358,28 @@ impl App {
         // Any full-screen window in front gets the keyboard entirely: native
         // Alt+Tab, Win+R, Win+D. Recognising only Steam/D3D games left the hook
         // on inside other games and ate those keys.
+        // While a full-screen game exists at all, even minimised, our own
+        // Alt+Tab switcher is off and Windows' own does the switching, in
+        // both directions, exactly as stock. Intercepting the return and
+        // activating the game ourselves is what broke it. Win keys stay
+        // ours on the desktop (Win+V/D verified); in the game the hook is
+        // stopped entirely below.
+        let present = self.st.cfg.games.step_aside && wins::any_fullscreen_game(&self.st.wins.iter().map(|w| w.hwnd).collect::<Vec<_>>());
+        if present != self.game_present {
+            util::debug_log(&format!("fullscreen game present={present}"));
+            self.game_present = present;
+            keys::reset();
+            if present && !self.switch_all.is_empty() {
+                self.end_switch();
+            }
+        }
+        keys::ALT_TAB.store(!present && !self.run.trial && self.st.cfg.general.alt_tab, Relaxed);
         let front_full = wins::fullscreen(front).is_some();
         let game = smooth_core::config::step_aside_for_game(self.st.cfg.games.step_aside, front_full, !covered.is_empty(), wins::game_running());
         if game != self.game {
             util::debug_log(&format!("step_aside game={game} front={front} front_fullscreen={front_full} covered={covered:?}"));
             self.game = game;
+            keys::reset();
             if game {
                 self.close(false);
                 keys::stop();

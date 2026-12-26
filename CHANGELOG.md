@@ -5,6 +5,12 @@ those who use Smooth: what they will notice, in plain words.
 
 ## Unreleased
 
+### Fixed
+
+- Alt+Tab with a full-screen game running is Windows' own again, in both directions, exactly as stock: while a
+  game exists, even minimised, Smooth does not intercept Alt+Tab or fight the display-mode change with repeated
+  activation. Clicking the game's bar icon switches once, natively.
+
 ### New
 
 - Experiment: a voice pill while you are in a Discord voice call, muted or not (Settings, Bar, Voice pill, off by
