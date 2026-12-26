@@ -301,7 +301,24 @@ fn steam_icon(app: &str, px: i32) -> Option<Pixels> {
 }
 
 pub fn launch(id: &str, admin: bool) -> bool {
+    // One launch sequence per app at a time. Every click spawns a thread,
+    // and a packaged launch can walk its doors for half a minute; parallel
+    // sequences for the same single-instance app interleave their signals
+    // and verification polls, and each new spawn can kill the surfacing
+    // the previous one started. Extra clicks while one is in flight are
+    // the same request, so they are dropped, not queued.
+    use std::sync::{Mutex, OnceLock};
+    static IN_FLIGHT: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let in_flight = IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut set = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(id.to_owned()) {
+            crate::util::debug_log(&format!("launch debounced id={id} already in progress"));
+            return true;
+        }
+    }
     let ok = launch_inner(id, admin);
+    in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     crate::util::debug_log(&format!("launch id={id} admin={admin} ok={ok}"));
     ok
 }
@@ -389,6 +406,22 @@ fn launch_inner(id: &str, admin: bool) -> bool {
             return true;
         }
     }
+    // No shortcut file stands for a packaged pin (the pin lives only in
+    // the taskbar registry), so make the shortcut Explorer would have:
+    // a `.lnk` carrying the app id in its System.AppUserModel.ID property.
+    // The shell activates the package from that property instead of
+    // running the target bare — the closest thing to a pin click.
+    if id.contains('!') && !admin && attempt(id, "lnk-aumid", || launch_lnk_aumid(id, false)) {
+        return true;
+    }
+    if id.contains('!') && !admin && attempt(id, "lnk-explorer", || launch_lnk_aumid(id, true)) {
+        return true;
+    }
+    // The shell item's own default verb, the door a double-click in the
+    // AppsFolder view uses.
+    if id.contains('!') && !admin && attempt(id, "verb", || invoke_default_verb(id)) {
+        return true;
+    }
     let direct = id.contains(":\\");
     if admin && !direct {
         // Only a real program can be started as administrator.
@@ -463,6 +496,81 @@ fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
         crate::util::debug_log(&format!("launch visible windows {:?}", crate::wins::visible_aumids()));
     }
     called && window.is_some()
+}
+/// Write a `.lnk` for this packaged app into Smooth's own data folder,
+/// with System.AppUserModel.ID set to the app id, and open it. With
+/// `via_explorer` the target is `explorer.exe shell:AppsFolder\<id>`
+/// (the Start-menu spelling); otherwise the target is the package's own
+/// executable, as a real taskbar pin's shortcut has it. Either way the
+/// app-id property is what makes the shell activate the package.
+fn launch_lnk_aumid(id: &str, via_explorer: bool) -> bool {
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    let (target, args) = if via_explorer {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        (format!(r"{root}\explorer.exe"), format!(r"shell:AppsFolder\{id}"))
+    } else {
+        match direct_exe_path(id) {
+            Some(p) => (p, String::new()),
+            None => return false,
+        }
+    };
+    let dir = crate::util::data_dir().join("launch");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    let file = dir.join(format!("{safe}{}.lnk", if via_explorer { "-explorer" } else { "" }));
+    let made = unsafe {
+        (|| -> Result<()> {
+            let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            l.SetPath(&HSTRING::from(&target))?;
+            if !args.is_empty() {
+                l.SetArguments(&HSTRING::from(&args))?;
+            }
+            let store: IPropertyStore = l.cast()?;
+            store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id))?;
+            store.Commit()?;
+            l.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)
+        })()
+    };
+    match made {
+        Ok(()) => {
+            crate::util::debug_log(&format!("launch lnk-aumid id={id} file={} target={target} args={args}", file.display()));
+            crate::util::run(&file.to_string_lossy(), "", false)
+        }
+        Err(e) => {
+            crate::util::debug_log(&format!("launch lnk-aumid id={id} error={e}"));
+            false
+        }
+    }
+}
+/// Invoke the default verb of the app's shell item, as a double-click in
+/// the AppsFolder view would.
+fn invoke_default_verb(id: &str) -> bool {
+    unsafe {
+        let Ok(it) = item(id) else { return false };
+        let Ok(menu) = it.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else {
+            crate::util::debug_log(&format!("launch verb id={id} no context menu"));
+            return false;
+        };
+        // CMIC_MASK_UNICODE (0x4000): the W verb fields are the live ones.
+        let verb = HSTRING::from("open");
+        let info = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: 0x4000,
+            nShow: 1, // SW_SHOWNORMAL
+            lpVerbW: PCWSTR(verb.as_ptr()),
+            ..Default::default()
+        };
+        match menu.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::util::debug_log(&format!("launch verb id={id} error={e}"));
+                false
+            }
+        }
+    }
 }
 fn activate_packaged(id: &str) -> bool {
     unsafe {
@@ -570,18 +678,41 @@ fn activate_protocol_bare(id: &str) -> bool {
 /// Start the package's own executable directly. Full-trust packaged apps
 /// are ordinary programs in a folder; running the exe is the signal a
 /// single instance redirects into surfacing itself.
-fn launch_direct_exe(id: &str) -> bool {
+fn direct_exe_path(id: &str) -> Option<String> {
     let app = id.split_once('!').map(|(_, a)| a).unwrap_or("");
     for place in package_places(id) {
         let Ok(manifest) = std::fs::read_to_string(Path::new(&place).join("AppxManifest.xml")) else { continue };
         if let Some(exe) = application_executable(&manifest, app) {
-            let path = Path::new(&place).join(&exe);
-            crate::util::debug_log(&format!("launch direct-exe id={id} path={}", path.display()));
-            return crate::util::run(&path.to_string_lossy(), "", false);
+            return Some(Path::new(&place).join(&exe).to_string_lossy().into_owned());
         }
     }
-    crate::util::debug_log(&format!("launch direct-exe id={id} none found"));
-    false
+    None
+}
+fn launch_direct_exe(id: &str) -> bool {
+    let Some(path) = direct_exe_path(id) else {
+        crate::util::debug_log(&format!("launch direct-exe id={id} none found"));
+        return false;
+    };
+    crate::util::debug_log(&format!("launch direct-exe id={id} path={path}"));
+    // Spawn it ourselves, not through the shell, so its exit is on the
+    // record: a packaged exe that dies instantly with a code says why
+    // every other door showed nothing.
+    match std::process::Command::new(&path).spawn() {
+        Ok(mut child) => {
+            let pid = child.id();
+            crate::util::debug_log(&format!("launch direct-exe id={id} pid={pid}"));
+            let id = id.to_owned();
+            std::thread::spawn(move || {
+                let code = child.wait().map(|s| s.code()).unwrap_or(None);
+                crate::util::debug_log(&format!("launch direct-exe id={id} pid={pid} exited code={code:?}"));
+            });
+            true
+        }
+        Err(e) => {
+            crate::util::debug_log(&format!("launch direct-exe id={id} spawn error={e}"));
+            false
+        }
+    }
 }
 /// The `Executable` of the manifest application with this id (or the
 /// first application when the id names none of them).

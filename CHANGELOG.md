@@ -13,7 +13,10 @@ those who use Smooth: what they will notice, in plain words.
   (a bare protocol link is how some packaged apps surface) and a foreground grant for the new process — a tray-hidden single-instance app
   that accepted activation but showed nothing no longer leaves the click doing nothing. A hidden window the
   app already owns is surfaced directly first, and the package's own executable is started as a further
-  door, with a foreground grant before every attempt.
+  door, with a foreground grant before every attempt. Where no shortcut file stands for the app, one carrying
+  its app id is made and opened, as a taskbar pin's shortcut works, and the shell item's own open verb is
+  tried too. Repeated clicks while a launch is still walking its doors no longer start rival launch
+  sequences for the same app.
 - Returning to a full-screen game at a different resolution no longer drops back to minimised about a second
   later: the display-mode change no longer triggers an overlay rebuild over the game, step-aside holds through
   the nobody-in-front moment, and nothing periodic touches windows, the taskbar or the keyboard hook while a
