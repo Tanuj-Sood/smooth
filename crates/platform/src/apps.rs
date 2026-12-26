@@ -405,8 +405,17 @@ fn launch_inner(id: &str, admin: bool) -> bool {
     // apps that refuse every Smooth-invoked door (their process dies
     // windowless unless Explorer is the invoker). Replicate that: hand the
     // desktop `.lnk` to a detached explorer.exe, as a double-click does.
-    if id.contains('!') && !admin && attempt(id, "desktop-lnk", || launch_desktop_lnk(id)) {
-        return true;
+    if id.contains('!') && !admin {
+        if attempt(id, "desktop-lnk", || launch_desktop_lnk(id)) {
+            return true;
+        }
+        // Stop here. Hammering every remaining door (verb, activation,
+        // protocol, direct exe) can poison a single-instance packaged
+        // app so even a desktop double-click stops surfacing it. One
+        // Explorer-invoked attempt leaves the desktop shortcut — the
+        // user's guaranteed way in — working.
+        crate::util::debug_log(&format!("launch stopped-to-protect-desktop-launch id={id}"));
+        return false;
     }
     if let Some(file) = shortcut_file(id) {
         if attempt(id, "shortcut", || crate::util::run(&file, "", admin)) {
@@ -529,6 +538,7 @@ fn launch_desktop_lnk(id: &str) -> bool {
         }
     }
     let Some(exe) = direct_exe_path(id) else { return false };
+    let existing = file.is_some();
     let file = match file {
         Some(f) => f,
         None => {
@@ -541,22 +551,25 @@ fn launch_desktop_lnk(id: &str) -> bool {
             desktop.join(format!("{safe}.lnk"))
         }
     };
-    // (Re)write the shortcut so its app id and icon are right even when it
-    // was copied from elsewhere without an icon location.
-    let made = unsafe {
-        (|| -> Result<()> {
-            let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            l.SetPath(&HSTRING::from(&exe))?;
-            let _ = l.SetIconLocation(&HSTRING::from(&exe), 0);
-            let store: IPropertyStore = l.cast()?;
-            store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id))?;
-            store.Commit()?;
-            l.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)
-        })()
-    };
-    if let Err(e) = made {
-        crate::util::debug_log(&format!("launch desktop-lnk id={id} error={e}"));
-        return false;
+    // Never rewrite an existing desktop shortcut: it may be the user's
+    // working way into the app, and rewriting target/icon/app-id can
+    // break it. Icon is set only when we create the shortcut.
+    if !existing {
+        let made = unsafe {
+            (|| -> Result<()> {
+                let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                l.SetPath(&HSTRING::from(&exe))?;
+                let _ = l.SetIconLocation(&HSTRING::from(&exe), 0);
+                let store: IPropertyStore = l.cast()?;
+                store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id))?;
+                store.Commit()?;
+                l.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)
+            })()
+        };
+        if let Err(e) = made {
+            crate::util::debug_log(&format!("launch desktop-lnk id={id} error={e}"));
+            return false;
+        }
     }
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let explorer = format!(r"{root}\explorer.exe");

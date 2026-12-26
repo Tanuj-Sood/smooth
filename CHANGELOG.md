@@ -16,7 +16,9 @@ those who use Smooth: what they will notice, in plain words.
 
 - Packaged apps are launched through their desktop shortcut handed to Explorer, replicating a desktop
   double-click for apps that refuse every other door; the shortcut is created if missing and carries
-  the app's own icon.
+  the app's own icon. An existing desktop shortcut is never rewritten, and if that one attempt shows
+  no window Smooth stops instead of hammering every other launch door, so the desktop shortcut keeps
+  working as a way in.
 - Packaged-app default verb now tries the menu offset and the "open" verb string with a real owner
   window and invoke point, logging each step; a null verb was rejected outright.
 - Minimise flight target is inset from the screen edge and every answer is debug-logged, so a bottom
