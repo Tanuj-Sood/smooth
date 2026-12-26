@@ -625,6 +625,12 @@ pub fn fullscreen_game(h: isize) -> bool {
 pub fn any_fullscreen_game(hs: &[isize]) -> bool {
     hs.iter().any(|h| fullscreen_game(*h))
 }
+/// Which window makes a full-screen game "present", for the debug log:
+/// a maximised ordinary app tripping this would silently disable our
+/// Alt+Tab and overlay raising, so the culprit must be nameable.
+pub fn fullscreen_game_window(hs: &[isize]) -> Option<isize> {
+    hs.iter().copied().find(|h| fullscreen_game(*h))
+}
 /// Windows itself says a full-screen game is running.
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }

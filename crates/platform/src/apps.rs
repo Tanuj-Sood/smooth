@@ -15,7 +15,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::{RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_NAME};
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, DestroyIcon, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, CreatePopupMenu, DestroyIcon, DestroyMenu, HICON};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
@@ -411,15 +411,15 @@ fn launch_inner(id: &str, admin: bool) -> bool {
     // a `.lnk` carrying the app id in its System.AppUserModel.ID property.
     // The shell activates the package from that property instead of
     // running the target bare — the closest thing to a pin click.
+    // The shell item's own default verb, the door a double-click in the
+    // AppsFolder view uses.
+    if id.contains('!') && !admin && attempt(id, "verb", || invoke_default_verb(id)) {
+        return true;
+    }
     if id.contains('!') && !admin && attempt(id, "lnk-aumid", || launch_lnk_aumid(id, false)) {
         return true;
     }
     if id.contains('!') && !admin && attempt(id, "lnk-explorer", || launch_lnk_aumid(id, true)) {
-        return true;
-    }
-    // The shell item's own default verb, the door a double-click in the
-    // AppsFolder view uses.
-    if id.contains('!') && !admin && attempt(id, "verb", || invoke_default_verb(id)) {
         return true;
     }
     let direct = id.contains(":\\");
@@ -483,7 +483,7 @@ fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
     }
     let mut window = None;
     if called {
-        for _ in 0..20 {
+        for _ in 0..10 {
             window = crate::wins::window_for_aumid(id);
             if window.is_some() {
                 break;
@@ -554,16 +554,25 @@ fn invoke_default_verb(id: &str) -> bool {
             crate::util::debug_log(&format!("launch verb id={id} no context menu"));
             return false;
         };
-        // CMIC_MASK_UNICODE (0x4000): the W verb fields are the live ones.
-        let verb = HSTRING::from("open");
+        // Populate the menu first: AppsFolder handlers reject a bare
+        // "open" verb string with E_INVALIDARG until QueryContextMenu has
+        // built the verb table; then invoke by offset (the default item),
+        // with a real owner window and both verb spellings filled.
+        let hmenu = CreatePopupMenu().unwrap_or_default();
+        let _ = menu.QueryContextMenu(hmenu, 0, 1, 0x7fff, CMF_DEFAULTONLY);
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            // CMIC_MASK_UNICODE (0x4000): the W verb fields are the live ones.
             fMask: 0x4000,
+            hwnd: HWND(crate::wins::foreground() as *mut core::ffi::c_void),
+            lpVerb: PCSTR(std::ptr::null()),
+            lpVerbW: PCWSTR(std::ptr::null()),
             nShow: 1, // SW_SHOWNORMAL
-            lpVerbW: PCWSTR(verb.as_ptr()),
             ..Default::default()
         };
-        match menu.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO) {
+        let invoked = menu.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO);
+        let _ = DestroyMenu(hmenu);
+        match invoked {
             Ok(()) => true,
             Err(e) => {
                 crate::util::debug_log(&format!("launch verb id={id} error={e}"));

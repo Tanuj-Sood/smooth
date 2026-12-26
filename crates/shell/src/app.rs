@@ -1421,9 +1421,10 @@ impl App {
         // activating the game ourselves is what broke it. Win keys stay
         // ours on the desktop (Win+V/D verified); in the game the hook is
         // stopped entirely below.
-        let present = self.st.cfg.games.step_aside && wins::any_fullscreen_game(&self.st.wins.iter().map(|w| w.hwnd).collect::<Vec<_>>());
+        let culprit = if self.st.cfg.games.step_aside { wins::fullscreen_game_window(&self.st.wins.iter().map(|w| w.hwnd).collect::<Vec<_>>()) } else { None };
+        let present = culprit.is_some();
         if present != self.game_present {
-            util::debug_log(&format!("fullscreen game present={present}"));
+            util::debug_log(&format!("fullscreen game present={present} culprit={culprit:?} title={:?}", culprit.map(wins::title)));
             self.game_present = present;
             keys::reset();
             if present && !self.switch_all.is_empty() {

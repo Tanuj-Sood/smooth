@@ -7,6 +7,10 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Packaged-app launch tries the shell item's default verb first (menu populated before invoking, as a
+  double-click does) and each door is verified for 2.5 seconds instead of 5, so a failing launch
+  sequence finishes sooner. The debug log now names the window that makes a full-screen game "present".
+
 - Launching a packaged app from the bar or search now believes it only once a window actually shows. The
   pinned shortcut is tried first, as Explorer does, then activation, the Apps folder and the program behind
   the name, each checked for a visible window before the next is tried, including the app's own declared protocol
