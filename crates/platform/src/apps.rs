@@ -367,6 +367,23 @@ fn launch_inner(id: &str, admin: bool) -> bool {
     // single instance answers. That preserves target, arguments and
     // working directory exactly, for stub launchers and profile shortcuts
     // alike. A packaged launch is only believed once a window shows.
+    // A tray-hidden single instance may already own a real but hidden
+    // window. Surfacing it directly beats every launch signal.
+    if id.contains('!') {
+        let hidden = crate::wins::all_windows_for_aumid(id);
+        for (_, desc) in &hidden {
+            crate::util::debug_log(&format!("launch existing window {desc}"));
+        }
+        if let Some((h, _)) = hidden.first() {
+            let h = *h;
+            if attempt(id, "surface", || {
+                crate::wins::surface(h);
+                true
+            }) {
+                return true;
+            }
+        }
+    }
     if let Some(file) = shortcut_file(id) {
         if attempt(id, "shortcut", || crate::util::run(&file, "", admin)) {
             return true;
@@ -391,7 +408,16 @@ fn launch_inner(id: &str, admin: bool) -> bool {
     if id.contains('!') && attempt(id, "activate", || activate_packaged(id)) {
         return true;
     }
+    if id.contains('!') && attempt(id, "activate-flags", || activate_packaged_flags(id)) {
+        return true;
+    }
     if id.contains('!') && attempt(id, "protocol", || activate_protocol(id)) {
+        return true;
+    }
+    if id.contains('!') && attempt(id, "protocol-bare", || activate_protocol_bare(id)) {
+        return true;
+    }
+    if id.contains('!') && attempt(id, "direct-exe", || launch_direct_exe(id)) {
         return true;
     }
     if attempt(id, "appsfolder", || crate::util::run(&format!("shell:AppsFolder\\{id}"), "", admin)) {
@@ -412,6 +438,11 @@ fn launch_inner(id: &str, admin: bool) -> bool {
 /// Desktop apps keep the old trust-the-call behaviour: their window may
 /// legitimately carry no app id to check against.
 fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
+    // Any process may take the foreground after this grant; without it a
+    // freshly started app can be refused and hide itself.
+    unsafe {
+        let _ = AllowSetForegroundWindow(u32::MAX);
+    }
     let called = go();
     if !id.contains('!') {
         crate::util::debug_log(&format!("launch attempt {how} id={id} called={called}"));
@@ -419,7 +450,7 @@ fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
     }
     let mut window = None;
     if called {
-        for _ in 0..12 {
+        for _ in 0..20 {
             window = crate::wins::window_for_aumid(id);
             if window.is_some() {
                 break;
@@ -452,6 +483,24 @@ fn activate_packaged(id: &str) -> bool {
     }
 }
 
+fn activate_packaged_flags(id: &str) -> bool {
+    unsafe {
+        let Ok(m) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) else { return false };
+        // AO_NOERRORUI | AO_NOSPLASHSCREEN: the quiet door, in case the
+        // splash/error UI path is what the app chokes on.
+        match m.ActivateApplication(&HSTRING::from(id), PCWSTR::null(), ACTIVATEOPTIONS(2 | 4)) {
+            Ok(pid) => {
+                crate::util::debug_log(&format!("launch activate-flags id={id} pid={pid}"));
+                let _ = AllowSetForegroundWindow(pid);
+                true
+            }
+            Err(e) => {
+                crate::util::debug_log(&format!("launch activate-flags id={id} error={e}"));
+                false
+            }
+        }
+    }
+}
 /// Some packaged apps surface only through their declared protocol: a bare
 /// `scheme://` link is the signal their hidden instance answers. Find the
 /// protocol in the package manifest and open it, generically for any
@@ -460,15 +509,28 @@ fn activate_packaged(id: &str) -> bool {
 /// and architecture between the two (`Name_version_arch__publisherhash`),
 /// so matching must anchor on both ends, never a plain prefix.
 fn activate_protocol(id: &str) -> bool {
-    let Some((family, _)) = id.split_once('!') else { return false };
+    let places = package_places(id);
+    for place in &places {
+        let Ok(manifest) = std::fs::read_to_string(Path::new(place).join("AppxManifest.xml")) else { continue };
+        if let Some(scheme) = protocol_scheme(&manifest) {
+            crate::util::debug_log(&format!("launch protocol id={id} scheme={scheme} place={place}"));
+            return crate::util::open(&format!("{scheme}://"));
+        }
+    }
+    crate::util::debug_log(&format!("launch protocol id={id} none declared places={}", places.len()));
+    false
+}
+/// Every folder this packaged app may live in, most direct first: the
+/// shell's own record for the app id, the AppModel repository, then the
+/// WindowsApps folder itself. Matching anchors on both ends of the full
+/// package name, never a plain prefix (see above).
+fn package_places(id: &str) -> Vec<String> {
+    let Some((family, _)) = id.split_once('!') else { return vec![] };
     let (name, hash) = family.rsplit_once('_').unwrap_or((family, ""));
     let ours = |full: &str| {
         let full = full.to_lowercase();
         full.starts_with(&format!("{}_", name.to_lowercase())) && (hash.is_empty() || full.ends_with(&format!("_{}", hash.to_lowercase())))
     };
-    // Places the package may live, most direct first: the shell's own
-    // record for this app id, the AppModel repository, then the
-    // WindowsApps folder itself.
     let mut places: Vec<String> = vec![];
     if let Some(place) = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PACKAGE_PLACE)).filter(|p| !p.is_empty()) {
         places.push(place);
@@ -493,15 +555,52 @@ fn activate_protocol(id: &str) -> bool {
     }
     places.sort();
     places.dedup();
-    for place in &places {
-        let Ok(manifest) = std::fs::read_to_string(Path::new(place).join("AppxManifest.xml")) else { continue };
+    places
+}
+fn activate_protocol_bare(id: &str) -> bool {
+    for place in package_places(id) {
+        let Ok(manifest) = std::fs::read_to_string(Path::new(&place).join("AppxManifest.xml")) else { continue };
         if let Some(scheme) = protocol_scheme(&manifest) {
-            crate::util::debug_log(&format!("launch protocol id={id} scheme={scheme} place={place}"));
-            return crate::util::open(&format!("{scheme}://"));
+            crate::util::debug_log(&format!("launch protocol-bare id={id} scheme={scheme}"));
+            return crate::util::open(&format!("{scheme}:"));
         }
     }
-    crate::util::debug_log(&format!("launch protocol id={id} none declared places={}", places.len()));
     false
+}
+/// Start the package's own executable directly. Full-trust packaged apps
+/// are ordinary programs in a folder; running the exe is the signal a
+/// single instance redirects into surfacing itself.
+fn launch_direct_exe(id: &str) -> bool {
+    let app = id.split_once('!').map(|(_, a)| a).unwrap_or("");
+    for place in package_places(id) {
+        let Ok(manifest) = std::fs::read_to_string(Path::new(&place).join("AppxManifest.xml")) else { continue };
+        if let Some(exe) = application_executable(&manifest, app) {
+            let path = Path::new(&place).join(&exe);
+            crate::util::debug_log(&format!("launch direct-exe id={id} path={}", path.display()));
+            return crate::util::run(&path.to_string_lossy(), "", false);
+        }
+    }
+    crate::util::debug_log(&format!("launch direct-exe id={id} none found"));
+    false
+}
+/// The `Executable` of the manifest application with this id (or the
+/// first application when the id names none of them).
+fn application_executable(manifest: &str, app: &str) -> Option<String> {
+    let mut first = None;
+    for part in manifest.split("<Application ").skip(1) {
+        let head = part.split('>').next().unwrap_or("");
+        let attr = |name: &str| {
+            let at = head.find(&format!("{name}=\""))? + name.len() + 2;
+            head[at..].split('"').next().map(str::to_owned)
+        };
+        if let Some(exe) = attr("Executable") {
+            if attr("Id").is_some_and(|i| i.eq_ignore_ascii_case(app)) {
+                return Some(exe);
+            }
+            first.get_or_insert(exe);
+        }
+    }
+    first
 }
 /// The first protocol scheme a package manifest declares, if any.
 fn protocol_scheme(manifest: &str) -> Option<String> {
@@ -716,6 +815,10 @@ mod tests {
         let manifest = r#"<uap:Extension Category="windows.protocol"><uap:Protocol Name="hatch"><uap:DisplayName>x</uap:DisplayName></uap:Protocol></uap:Extension>"#;
         assert_eq!(protocol_scheme(manifest).as_deref(), Some("hatch"));
         assert_eq!(protocol_scheme("<Package/>"), None);
+        let manifest = r#"<Application Id="App" Executable="Main.exe" EntryPoint="Windows.FullTrustApplication"><Application Id="Host" Executable="Host.exe">"#;
+        assert_eq!(application_executable(manifest, "App").as_deref(), Some("Main.exe"));
+        assert_eq!(application_executable(manifest, "Host").as_deref(), Some("Host.exe"));
+        assert_eq!(application_executable(manifest, "Nope").as_deref(), Some("Main.exe"));
     }
     #[test]
     fn a_shortcut_with_arguments_does_not_own_the_program() {

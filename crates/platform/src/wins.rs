@@ -169,6 +169,44 @@ pub fn window_for_aumid(aumid: &str) -> Option<isize> {
 pub fn visible_aumids() -> Vec<String> {
     Lister::default().list().into_iter().map(|w| format!("{}:{}", w.hwnd, w.aumid)).collect()
 }
+/// Every top-level window belonging to this app id, hidden or cloaked
+/// included, described for the debug log. A tray-hidden single instance
+/// keeps a real window that the taskbar list never shows; surfacing it
+/// directly is the one signal such an app cannot ignore.
+pub fn all_windows_for_aumid(aumid: &str) -> Vec<(isize, String)> {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        true.into()
+    }
+    let family = aumid.split('!').next().unwrap_or(aumid);
+    let mut all: Vec<HWND> = Vec::with_capacity(256);
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
+    }
+    all.into_iter()
+        .filter_map(|h| {
+            let o = owner_of(h);
+            let mine = o.aumid.eq_ignore_ascii_case(aumid)
+                || o.aumid.split('!').next().is_some_and(|f| f.eq_ignore_ascii_case(family))
+                || o.exe.to_lowercase().contains(&format!("\\{}_", family.split('_').next().unwrap_or(family).to_lowercase()));
+            mine.then(|| {
+                let (vis, iconic, cloak) = unsafe { (IsWindowVisible(h).as_bool(), IsIconic(h).as_bool(), cloaked(h)) };
+                (id(h), format!("hwnd={} pid={} class={} title={:?} aumid={} exe={} visible={vis} iconic={iconic} cloaked={cloak}", id(h), o.pid, class(h), title(id(h)), o.aumid, o.exe))
+            })
+        })
+        .collect()
+}
+/// Show a hidden window and bring it forward.
+pub fn surface(h: isize) {
+    unsafe {
+        let w = hwnd(h);
+        let _ = ShowWindowAsync(w, SW_RESTORE);
+        let _ = ShowWindowAsync(w, SW_SHOW);
+        crate::util::earn_foreground();
+        let _ = SetForegroundWindow(w);
+        let _ = BringWindowToTop(w);
+    }
+}
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }

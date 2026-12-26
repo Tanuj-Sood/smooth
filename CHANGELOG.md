@@ -11,7 +11,9 @@ those who use Smooth: what they will notice, in plain words.
   pinned shortcut is tried first, as Explorer does, then activation, the Apps folder and the program behind
   the name, each checked for a visible window before the next is tried, including the app's own declared protocol
   (a bare protocol link is how some packaged apps surface) and a foreground grant for the new process — a tray-hidden single-instance app
-  that accepted activation but showed nothing no longer leaves the click doing nothing.
+  that accepted activation but showed nothing no longer leaves the click doing nothing. A hidden window the
+  app already owns is surfaced directly first, and the package's own executable is started as a further
+  door, with a foreground grant before every attempt.
 - Returning to a full-screen game at a different resolution no longer drops back to minimised about a second
   later: the display-mode change no longer triggers an overlay rebuild over the game, step-aside holds through
   the nobody-in-front moment, and nothing periodic touches windows, the taskbar or the keyboard hook while a
