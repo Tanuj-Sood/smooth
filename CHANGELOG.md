@@ -7,6 +7,14 @@ those who use Smooth: what they will notice, in plain words.
 
 ### New
 
+- Experiment: a voice pill while Discord is using the microphone (Settings, Bar, Voice pill, off by default). It says
+  whether the microphone is live or muted, and a click mutes it. Who is speaking is not shown: Discord only tells
+  registered apps the user has authorised.
+- The pill's cover art wears a ring showing how far through the track it is, and the lyric line in the bar has its
+  own switch (Settings, Bar).
+- Quick settings gains microphone mute, a camera switch and a power-mode tile that steps Efficiency, Balanced,
+  Performance. Night light still opens the Windows switch; Windows offers no way to flip it directly.
+
 - Experiment, off by default (Settings, Bar, Animate from bar icons): windows minimise to and restore from their bar icon.
 
 - Optional synced lyrics in the pill and player, from LRCLIB. Off by default.
@@ -23,6 +31,9 @@ those who use Smooth: what they will notice, in plain words.
   on no longer exiles it to the far end of the bar, and a file that already has it there is gathered back.
 - Full-screen games get the keyboard entirely, whatever launcher they came from: native Alt+Tab, Win+R and Win+D in game.
 - Alt+Tab back into a minimised full-screen game keeps asking until it is in front, instead of giving up after one dropped request.
+- Returning to a full-screen game by clicking its bar icon works first try, repeatedly, in any order with Alt+Tab.
+  Bringing a window forward is now always verified, not only when it was minimised, and full-screen windows are not
+  given a minimise flight path.
 - Win+D shows the desktop and brings the windows back while the taskbar is replaced.
 - Win+R opens the Run dialog of Windows again while the taskbar is replaced, and typing `run` in search offers it too.
 - New versions are only looked for when you click in Settings → About. Nothing is checked in the background and there is no

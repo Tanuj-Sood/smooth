@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, media, net, notify, power, privacy, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -291,6 +291,18 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.dirty |= topic::SOUND;
             }
+            Act::MicMute => {
+                if let Some(m) = &mut self.st.sound.mic_muted {
+                    *m ^= true;
+                }
+                let _ = self.to.audio.send(audio::Cmd::ToggleMicMute);
+                self.dirty |= topic::SOUND;
+            }
+            Act::Camera(allowed) => {
+                privacy::set_camera(allowed);
+                self.st.in_use.camera_allowed = allowed;
+                self.dirty |= topic::VIEW;
+            }
             Act::MuteApp(exe, on) => {
                 for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
                     s.muted = on;
@@ -402,8 +414,14 @@ impl App {
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str) {
         let w = self.windows_of(id);
-        let front = w.iter().position(|h| *h == self.st.active);
+        // Judge by the live foreground window, not the remembered one: after
+        // time in a full-screen game the remembered window can be stale, and
+        // a click meant to return to the game must never read as "already in
+        // front, put it away".
+        let live = wins::root_owner(wins::foreground());
+        let front = w.iter().position(|h| wins::root_owner(*h) == live);
         let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
+        util::debug_log(&format!("bar click id={id} windows={w:?} live_front={live} front={front:?} away={away}"));
         let Some(first) = w.first().copied() else {
             return self.launch(id.to_string(), false);
         };

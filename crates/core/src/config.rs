@@ -198,6 +198,10 @@ pub struct Bar {
     /// Experiment: answer HSHELL_GETMINRECT with the bar icon's place so
     /// windows minimise to / restore from their icon. Off until proven.
     pub animate_from_icons: bool,
+    /// Show a voice pill while Discord is using the microphone. Off by default.
+    pub voice_pill: bool,
+    /// The current lyric line in the pill, when lyrics are on at all.
+    pub lyrics_line: bool,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
@@ -360,6 +364,8 @@ impl Default for Bar {
             labels: true,
             mouse_battery: true,
             animate_from_icons: false,
+            voice_pill: false,
+            lyrics_line: true,
             pins: None,
             hidden_apps: vec![],
             icons: BTreeMap::new(),

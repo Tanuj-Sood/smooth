@@ -172,10 +172,22 @@ fn main(ui: &mut Ui, mut a: Rect) {
             Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
         }),
         (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
-        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
+        // The microphone itself, not the sound coming out: lit while live.
+        (g::MIC, tr("Microphone"), st.sound.mic_muted.map(|m| !m), Act::MicMute),
+        (g::CAMERA, tr("Camera"), Some(st.in_use.camera_allowed), Act::Camera(!st.in_use.camera_allowed)),
+        // Windows keeps night light to itself; this opens its switch.
         (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
-        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+        // Each press steps the power mode on; the tile says which one.
+        (
+            g::SPEED,
+            st.mode.map(mode_name).unwrap_or(tr("Power")),
+            st.mode.map(|m| m != Mode::Balanced),
+            Act::Mode(match st.mode {
+                Some(Mode::Efficiency) => Mode::Balanced,
+                Some(Mode::Balanced) => Mode::Performance,
+                _ => Mode::Efficiency,
+            }),
+        ),
     ];
     let mut it = tiles.into_iter();
     for _ in 0..2 {
