@@ -14,6 +14,11 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Launching a packaged app now steps Smooth aside first — overlays vanish, the tray host and
+  keyboard hook stop, the real taskbar returns — then launches, and takes over again seconds
+  later. Some packaged apps never surface while Smooth is in the way at all, not even from a
+  desktop double-click; this leaves the user a way in regardless.
+
 - Packaged apps are launched through their desktop shortcut handed to Explorer, replicating a desktop
   double-click for apps that refuse every other door; the shortcut is created if missing and carries
   the app's own icon. An existing desktop shortcut is never rewritten, and if that one attempt shows

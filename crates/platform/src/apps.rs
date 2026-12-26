@@ -499,7 +499,7 @@ fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
     }
     let mut window = None;
     if called {
-        for _ in 0..10 {
+        for _ in 0..32 {
             window = crate::wins::window_for_aumid(id);
             if window.is_some() {
                 break;

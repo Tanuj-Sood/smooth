@@ -81,6 +81,8 @@ pub enum Tick {
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
+    /// A packaged app was launched stepped aside; take over again.
+    LaunchRestore,
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -190,6 +192,8 @@ pub struct App {
     /// creates new full-screen topmost overlay windows, and doing that
     /// over a game changing display mode minimises it again.
     rebuild_pending: bool,
+    /// Stepped aside so a packaged app can surface without us in the way.
+    pub launch_aside: bool,
     /// Windows Win+D minimised, to bring back on the next Win+D.
     desktop_hidden: Vec<isize>,
     visible: bool,
@@ -294,6 +298,7 @@ impl App {
             game_present: false,
             nobody_since: None,
             rebuild_pending: false,
+            launch_aside: false,
             desktop_hidden: vec![],
             visible: true,
             listening: false,
@@ -575,9 +580,18 @@ impl App {
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => {
-                if !self.game_present {
+                if !self.game_present && !self.launch_aside {
                     taskbar::cover();
                 }
+            }
+            Tick::LaunchRestore => {
+                self.launch_aside = false;
+                util::debug_log("launch step-aside over: taking over again");
+                for s in &self.screens {
+                    s.vanish(false);
+                }
+                self.take_over();
+                self.look_around();
             }
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
@@ -783,7 +797,7 @@ impl App {
             // full-screen game that is changing display mode: that is
             // enough to make an exclusive-full-screen game minimise
             // itself again, which reads as Alt+Tab being broken.
-            if !self.game_present {
+            if !self.game_present && !self.launch_aside {
                 for s in &self.screens {
                     s.raise();
                 }
@@ -1493,7 +1507,7 @@ impl App {
         if present && keys::SWITCHING.load(Relaxed) {
             keys::reset();
         }
-        if !game && !present {
+        if !game && !present && !self.launch_aside {
             // Recovery: overlays hidden for a game activation that did not
             // land come back on the next look, never stay gone. Never
             // while a game is present: raising overlays over it is what
@@ -1537,6 +1551,9 @@ impl App {
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        if self.launch_aside {
+            return;
+        }
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);

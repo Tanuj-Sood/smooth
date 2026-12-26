@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, privacy, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, keys, media, net, notify, power, privacy, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -460,6 +460,27 @@ impl App {
         self.expect();
         self.close(false);
         self.starts(&id);
+        // Some packaged apps never surface while Smooth is in the way at
+        // all — not via any launch door, and not even via a desktop
+        // double-click while Smooth runs; quitting Smooth makes the same
+        // shortcut work. So for a packaged launch, step aside exactly as
+        // for a full-screen game: overlays vanish, the fake tray host and
+        // keyboard hook stop, the real taskbar comes back, and only then
+        // is the app launched. Take over again a few seconds later, once
+        // its window exists (activating an existing window was never the
+        // problem). This also leaves a window where a desktop double-click
+        // works, so the user is never locked out of the app.
+        if id.contains('!') && !admin && !self.game {
+            util::debug_log(&format!("launch step-aside for packaged id={id}"));
+            self.launch_aside = true;
+            for s in &self.screens {
+                s.vanish(true);
+            }
+            keys::stop();
+            tray::stop();
+            taskbar::give_back(Duration::from_millis(500));
+            self.after(Tick::LaunchRestore, 9000);
+        }
         util::thread("launch", move || {
             apps::launch(&id, admin);
         });
