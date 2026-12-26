@@ -15,7 +15,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::{RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_NAME};
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, CreatePopupMenu, DestroyIcon, DestroyMenu, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetDesktopWindow, GetMenuDefaultItem, GetMenuItemCount, HICON};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
@@ -546,39 +546,59 @@ fn launch_lnk_aumid(id: &str, via_explorer: bool) -> bool {
     }
 }
 /// Invoke the default verb of the app's shell item, as a double-click in
-/// the AppsFolder view would.
+/// the AppsFolder view would. Several spellings are tried, each logged:
+/// handlers differ in which they accept, and a bare null verb (offset 0
+/// with CMIC_MASK_UNICODE and null W fields) is rejected E_INVALIDARG.
 fn invoke_default_verb(id: &str) -> bool {
     unsafe {
-        let Ok(it) = item(id) else { return false };
+        let Ok(it) = item(id) else {
+            crate::util::debug_log(&format!("launch verb id={id} no shell item"));
+            return false;
+        };
         let Ok(menu) = it.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else {
             crate::util::debug_log(&format!("launch verb id={id} no context menu"));
             return false;
         };
-        // Populate the menu first: AppsFolder handlers reject a bare
-        // "open" verb string with E_INVALIDARG until QueryContextMenu has
-        // built the verb table; then invoke by offset (the default item),
-        // with a real owner window and both verb spellings filled.
         let hmenu = CreatePopupMenu().unwrap_or_default();
-        let _ = menu.QueryContextMenu(hmenu, 0, 1, 0x7fff, CMF_DEFAULTONLY);
-        let info = CMINVOKECOMMANDINFOEX {
-            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-            // CMIC_MASK_UNICODE (0x4000): the W verb fields are the live ones.
-            fMask: 0x4000,
-            hwnd: HWND(crate::wins::foreground() as *mut core::ffi::c_void),
-            lpVerb: PCSTR(std::ptr::null()),
-            lpVerbW: PCWSTR(std::ptr::null()),
-            nShow: 1, // SW_SHOWNORMAL
-            ..Default::default()
-        };
-        let invoked = menu.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO);
-        let _ = DestroyMenu(hmenu);
-        match invoked {
-            Ok(()) => true,
-            Err(e) => {
-                crate::util::debug_log(&format!("launch verb id={id} error={e}"));
-                false
+        // Full menu, not DEFAULTONLY: some handlers only build their verb
+        // table for a normal query.
+        let queried = menu.QueryContextMenu(hmenu, 0, 1, 0x7fff, CMF_NORMAL);
+        let count = GetMenuItemCount(Some(hmenu));
+        let default = GetMenuDefaultItem(hmenu, 0, windows::Win32::UI::WindowsAndMessaging::GET_MENU_DEFAULT_ITEM_FLAGS(0));
+        crate::util::debug_log(&format!("launch verb id={id} query={queried:?} items={count} default={default}"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let fg = crate::wins::foreground();
+        let owner = if fg != 0 { HWND(fg as *mut core::ffi::c_void) } else { GetDesktopWindow() };
+        // 1) By menu offset of the default item (id - idCmdFirst).
+        // 2) By the "open" verb string, both spellings, point included.
+        let offset = if default > 0 { (default - 1) as usize } else { 0 };
+        let tries: [(&str, PCSTR, PCWSTR); 2] =
+            [("offset", PCSTR(offset as *const u8), PCWSTR(offset as *const u16)), ("open", PCSTR(c"open".as_ptr().cast()), PCWSTR(windows::core::w!("open").as_ptr()))];
+        let mut ok = false;
+        for (name, verb, verb_w) in tries {
+            let info = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                // CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE
+                fMask: 0x4000 | 0x2000_0000,
+                hwnd: owner,
+                lpVerb: verb,
+                lpVerbW: verb_w,
+                nShow: 1,
+                ptInvoke: pt,
+                ..Default::default()
+            };
+            match menu.InvokeCommand(&info as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO) {
+                Ok(()) => {
+                    crate::util::debug_log(&format!("launch verb id={id} via={name} ok"));
+                    ok = true;
+                    break;
+                }
+                Err(e) => crate::util::debug_log(&format!("launch verb id={id} via={name} error={e}")),
             }
         }
+        let _ = DestroyMenu(hmenu);
+        ok
     }
 }
 fn activate_packaged(id: &str) -> bool {

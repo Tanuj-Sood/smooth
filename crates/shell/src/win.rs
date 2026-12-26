@@ -243,7 +243,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             _ if m == shell && shell != 0 && w.0 == 5 => {
                 if l.0 != 0 {
                     let info = l.0 as *mut (isize, [i16; 4]);
-                    if let Some((left, top, right, bottom)) = min_rect((*info).0) {
+                    let answer = min_rect((*info).0);
+                    smooth_platform::util::debug_log(&format!("minrect h={} answer={answer:?}", (*info).0));
+                    if let Some((left, top, right, bottom)) = answer {
                         (*info).1 = [left, top, right, bottom];
                         return LRESULT(1);
                     }

@@ -56,7 +56,9 @@ pub fn icon_rect(island_x: f32, island_y: f32, index: usize, screen: Screen) -> 
         let v = v.round();
         (v >= i16::MIN as f32 && v <= i16::MAX as f32).then_some(v as i16)
     };
-    Some((fit(left)?, fit(top)?, fit(right)?, fit(bottom)?))
+    // Inset a little: a rect flush with the screen edge (bottom bar) can
+    // be ignored by the animation; the icon centre is what matters.
+    Some((fit(left + 4.0)?, fit(top + 4.0)?, fit(right - 4.0)?, fit(bottom - 4.0)?))
 }
 
 #[cfg(test)]
@@ -68,7 +70,7 @@ mod tests {
         // Island at x=1000 on a 2560×1600 screen at 125%: Start occupies
         // 1005..1047, the first app 1047..1089, centred at 1068 units.
         let r = icon_rect(1000.0, 1240.0, 0, Screen { x: 0, y: 0, w: 2560, h: 1600, scale: 1.25 }).unwrap();
-        assert_eq!(r, (1311, 1554, 1359, 1596));
+        assert_eq!(r, (1315, 1558, 1355, 1592));
     }
 
     #[test]

@@ -14,6 +14,10 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Packaged-app default verb now tries the menu offset and the "open" verb string with a real owner
+  window and invoke point, logging each step; a null verb was rejected outright.
+- Minimise flight target is inset from the screen edge and every answer is debug-logged, so a bottom
+  bar answers like a top bar.
 - Minimising with a window's own minimise button now flies it to its bar icon too, even when the
   window was maximised and covering the bar; before, the icon registry was emptied while the bar was
   kept off, so the window flew to the default place.
