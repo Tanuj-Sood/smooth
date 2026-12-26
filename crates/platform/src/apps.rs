@@ -401,6 +401,13 @@ fn launch_inner(id: &str, admin: bool) -> bool {
             }
         }
     }
+    // A desktop shortcut double-clicked in Explorer surfaces some packaged
+    // apps that refuse every Smooth-invoked door (their process dies
+    // windowless unless Explorer is the invoker). Replicate that: hand the
+    // desktop `.lnk` to a detached explorer.exe, as a double-click does.
+    if id.contains('!') && !admin && attempt(id, "desktop-lnk", || launch_desktop_lnk(id)) {
+        return true;
+    }
     if let Some(file) = shortcut_file(id) {
         if attempt(id, "shortcut", || crate::util::run(&file, "", admin)) {
             return true;
@@ -497,6 +504,65 @@ fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
     }
     called && window.is_some()
 }
+/// Find (or create) this packaged app's desktop shortcut, give it the
+/// package executable's icon, and hand it to a detached explorer.exe —
+/// the closest replication of a desktop double-click, whose invoker is
+/// Explorer itself rather than Smooth.
+fn launch_desktop_lnk(id: &str) -> bool {
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    let Some(profile) = std::env::var_os("USERPROFILE") else { return false };
+    let desktop = PathBuf::from(profile).join("Desktop");
+    let mut file: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(&desktop).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let name = path.to_string_lossy().into_owned();
+        let Ok(it) = (unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(&name), None) }) else { continue };
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let packaged_stem = !stem.is_empty() && id.to_lowercase().contains(&stem.to_lowercase());
+        if prop(&it, &PKEY_AppUserModel_ID).eq_ignore_ascii_case(id) || packaged_stem {
+            file = Some(path);
+            break;
+        }
+    }
+    let Some(exe) = direct_exe_path(id) else { return false };
+    let file = match file {
+        Some(f) => f,
+        None => {
+            let display = item(id).and_then(|i| unsafe { i.GetDisplayName(SIGDN_NORMALDISPLAY) }).map(take).unwrap_or_default();
+            let safe: String = display.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+            let safe = safe.trim();
+            if safe.is_empty() {
+                return false;
+            }
+            desktop.join(format!("{safe}.lnk"))
+        }
+    };
+    // (Re)write the shortcut so its app id and icon are right even when it
+    // was copied from elsewhere without an icon location.
+    let made = unsafe {
+        (|| -> Result<()> {
+            let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            l.SetPath(&HSTRING::from(&exe))?;
+            let _ = l.SetIconLocation(&HSTRING::from(&exe), 0);
+            let store: IPropertyStore = l.cast()?;
+            store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id))?;
+            store.Commit()?;
+            l.cast::<IPersistFile>()?.Save(&HSTRING::from(file.as_os_str()), true)
+        })()
+    };
+    if let Err(e) = made {
+        crate::util::debug_log(&format!("launch desktop-lnk id={id} error={e}"));
+        return false;
+    }
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let explorer = format!(r"{root}\explorer.exe");
+    crate::util::debug_log(&format!("launch desktop-lnk id={id} file={} icon={exe}", file.display()));
+    std::process::Command::new(&explorer).arg(&file).spawn().is_ok()
+}
 /// Write a `.lnk` for this packaged app into Smooth's own data folder,
 /// with System.AppUserModel.ID set to the app id, and open it. With
 /// `via_explorer` the target is `explorer.exe shell:AppsFolder\<id>`
@@ -525,6 +591,9 @@ fn launch_lnk_aumid(id: &str, via_explorer: bool) -> bool {
         (|| -> Result<()> {
             let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             l.SetPath(&HSTRING::from(&target))?;
+            if !via_explorer {
+                let _ = l.SetIconLocation(&HSTRING::from(&target), 0);
+            }
             if !args.is_empty() {
                 l.SetArguments(&HSTRING::from(&args))?;
             }
