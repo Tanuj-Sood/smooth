@@ -199,7 +199,7 @@ fn rows(l: &mut List, p: Page) {
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
-            l.toggle(tr("Debug log"), tr("Writes game and Alt+Tab decisions to debug.log, for diagnosing trouble"), cfg.general.debug_log, |c| c.general.debug_log ^= true);
+            l.toggle(tr("Debug log"), tr("Writes game and Alt+Tab decisions to %LOCALAPPDATA%/Smooth/debug.log, for diagnosing trouble"), cfg.general.debug_log, |c| c.general.debug_log ^= true);
         }
         Page::Look => {
             l.section(tr("Glass"));
@@ -239,6 +239,8 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
             l.toggle(tr("Animate from bar icons"), tr("Experiment: windows minimise to and restore from their bar icon"), cfg.bar.animate_from_icons, |c| c.bar.animate_from_icons ^= true);
+            l.toggle(tr("Voice pill"), tr("While you are in a Discord voice call, muted or not, the pill says so and a click mutes the microphone"), cfg.bar.voice_pill, |c| c.bar.voice_pill ^= true);
+            l.toggle(tr("Lyrics line in the bar"), tr("The current line in the pill, when lyrics are on"), cfg.bar.lyrics_line, |c| c.bar.lyrics_line ^= true);
             l.toggle(tr("Mouse battery"), tr("A wireless mouse's charge beside the laptop's, asked of its dongle every few minutes"), cfg.bar.mouse_battery, |c| c.bar.mouse_battery ^= true);
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));

@@ -8,8 +8,8 @@ use smooth_core::layout::{fit_apps, grow, row, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
-pub const GAP: f32 = 8.0;
-pub const MARGIN: f32 = 8.0;
+pub const GAP: f32 = smooth_core::tokens::space::S;
+pub const MARGIN: f32 = smooth_core::tokens::space::S;
 /// The strip kept free for the bar.
 pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 

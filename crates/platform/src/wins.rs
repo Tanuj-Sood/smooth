@@ -156,6 +156,57 @@ impl Lister {
     }
 }
 
+/// A visible taskbar window belonging to this app id, if one exists.
+/// Used to verify a launch actually showed something: a packaged or
+/// single-instance app can accept activation, return success, and still
+/// never put a window on screen.
+pub fn window_for_aumid(aumid: &str) -> Option<isize> {
+    let family = aumid.split('!').next().unwrap_or(aumid);
+    Lister::default().list().into_iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid) || w.aumid.split('!').next().is_some_and(|f| f.eq_ignore_ascii_case(family))).map(|w| w.hwnd)
+}
+/// Every visible window's app id, for diagnosing a launch that showed
+/// nothing (debug log only).
+pub fn visible_aumids() -> Vec<String> {
+    Lister::default().list().into_iter().map(|w| format!("{}:{}", w.hwnd, w.aumid)).collect()
+}
+/// Every top-level window belonging to this app id, hidden or cloaked
+/// included, described for the debug log. A tray-hidden single instance
+/// keeps a real window that the taskbar list never shows; surfacing it
+/// directly is the one signal such an app cannot ignore.
+pub fn all_windows_for_aumid(aumid: &str) -> Vec<(isize, String)> {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(h) };
+        true.into()
+    }
+    let family = aumid.split('!').next().unwrap_or(aumid);
+    let mut all: Vec<HWND> = Vec::with_capacity(256);
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
+    }
+    all.into_iter()
+        .filter_map(|h| {
+            let o = owner_of(h);
+            let mine = o.aumid.eq_ignore_ascii_case(aumid)
+                || o.aumid.split('!').next().is_some_and(|f| f.eq_ignore_ascii_case(family))
+                || o.exe.to_lowercase().contains(&format!("\\{}_", family.split('_').next().unwrap_or(family).to_lowercase()));
+            mine.then(|| {
+                let (vis, iconic, cloak) = unsafe { (IsWindowVisible(h).as_bool(), IsIconic(h).as_bool(), cloaked(h)) };
+                (id(h), format!("hwnd={} pid={} class={} title={:?} aumid={} exe={} visible={vis} iconic={iconic} cloaked={cloak}", id(h), o.pid, class(h), title(id(h)), o.aumid, o.exe))
+            })
+        })
+        .collect()
+}
+/// Show a hidden window and bring it forward.
+pub fn surface(h: isize) {
+    unsafe {
+        let w = hwnd(h);
+        let _ = ShowWindowAsync(w, SW_RESTORE);
+        let _ = ShowWindowAsync(w, SW_SHOW);
+        crate::util::earn_foreground();
+        let _ = SetForegroundWindow(w);
+        let _ = BringWindowToTop(w);
+    }
+}
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
@@ -170,6 +221,24 @@ pub fn pid(h: HWND) -> u32 {
 }
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
+}
+/// A window a click can actually bring back. One hidden to the tray is not:
+/// activating it does nothing, and the app must be started instead so its
+/// single-instance signal shows it again.
+pub fn usable(h: isize) -> bool {
+    unsafe { exists(h) && (IsWindowVisible(hwnd(h)).as_bool() || IsIconic(hwnd(h)).as_bool()) }
+}
+/// Restore a minimised window. Windows refuses `ShowWindowAsync` for programs
+/// that run as administrator (Task Manager among them): they get the keyboard
+/// but stay minimised. Switching to them is allowed and brings them back.
+fn restore(h: isize) {
+    unsafe {
+        let w = hwnd(h);
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+            crate::util::earn_foreground();
+            SwitchToThisWindow(w, true);
+        }
+    }
 }
 /// Whether bringing a window forward is worth another try. The window that
 /// was in front when the user chose the target may still be in front simply
@@ -194,21 +263,33 @@ pub fn activate(h: isize) {
     let front_at_start = root_owner(foreground());
     let was_iconic = unsafe { IsIconic(hwnd(h)).as_bool() };
     crate::util::debug_log(&format!("activate h={h} iconic={was_iconic} front_at_start={front_at_start}"));
-    unsafe {
-        let w = hwnd(h);
-        if was_iconic {
-            let _ = ShowWindowAsync(w, SW_RESTORE);
-        }
-    }
-    front(h);
-    if !was_iconic {
+    if fullscreen_game(h) || fullscreen(h).is_some() {
+        // A full-screen game changing the display mode (2560x1600 desktop,
+        // 2560x1440 game) is the shell's own business. Windows' taskbar and
+        // Alt+Tab switch to it once and leave it alone; our retry loop
+        // switching again every few hundred milliseconds fought the mode
+        // change and left the game unreachable and the keyboard state
+        // poisoned. One native switch, nothing else.
+        crate::util::debug_log(&format!("activate native switch h={h}"));
+        crate::util::earn_foreground();
+        unsafe { SwitchToThisWindow(hwnd(h), true) };
         return;
     }
-    // A minimised fullscreen game at another resolution takes a moment to come back: the
+    if was_iconic {
+        restore(h);
+    }
+    front(h);
+    // A fullscreen game at another resolution takes a moment to come back: the
     // display mode changes, the window is restored, and the first SetForegroundWindow is
-    // quietly dropped. Keep asking for about two seconds, until the target is in front,
-    // the user picks something else, or a newer activation supersedes this one.
+    // quietly dropped. That is true whether it was minimised or merely restored-but-not-
+    // in-front by an earlier click — gating the retry on `was_iconic` meant one bar-icon
+    // click could leave the game restored, unfocused and single-shot for every later
+    // Alt+Tab. So always verify the target actually came to the front, and keep asking
+    // for about two seconds until it is, the user picks something else, or a newer
+    // activation supersedes this one. Ordinary windows are in front at the first check
+    // and the thread ends there; nothing runs while idle.
     crate::util::thread("activate", move || {
+        let began = Instant::now();
         for tries in 0..10u32 {
             std::thread::sleep(Duration::from_millis(100 + u64::from(tries) * 60));
             if ACTIVATION.load(Relaxed) != gen {
@@ -216,16 +297,27 @@ pub fn activate(h: isize) {
             }
             let front_now = foreground();
             let target_front = front_now != 0 && root_owner(front_now) == root_owner(h);
-            crate::util::debug_log(&format!("activate retry {tries} h={h} front={front_now} target_front={target_front}"));
+            crate::util::debug_log(&format!(
+                "activate retry {tries} at={}ms h={h} front={front_now} target_front={target_front} iconic={} fullscreen={}",
+                began.elapsed().as_millis(),
+                unsafe { IsIconic(hwnd(h)).as_bool() },
+                fullscreen(h).is_some() || fullscreen_when_restored(h)
+            ));
             if !retry_forward(exists(h), target_front, root_owner(front_now), front_at_start, front_is_ours_or_desktop(), tries) {
                 return;
             }
             unsafe {
                 let w = hwnd(h);
                 if IsIconic(w).as_bool() {
-                    let _ = ShowWindowAsync(w, SW_RESTORE);
+                    // Still minimised after the first ask: an administrator
+                    // window refusing us, whatever the first call reported.
+                    // Switching is the way Windows lets us bring it back.
+                    restore(h);
+                    crate::util::earn_foreground();
+                    SwitchToThisWindow(w, true);
+                } else {
+                    let _ = BringWindowToTop(w);
                 }
-                let _ = BringWindowToTop(w);
             }
             front(h);
         }
@@ -237,7 +329,10 @@ pub fn minimise(h: isize) {
         let _ = ShowWindowAsync(hwnd(h), SW_MINIMIZE);
     }
 }
-/// Give it the keyboard, whatever state it is in.
+/// Give it the keyboard, whatever state it is in. Plain and native: the
+/// AttachThreadInput/SetActiveWindow/SetFocus version merged our input
+/// queue with the target's during display-mode changes and left Alt/Win
+/// state poisoned for every key after. Never again.
 pub fn front(h: isize) {
     crate::util::earn_foreground();
     unsafe {
@@ -451,6 +546,91 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
         q.left < r && q.right > l && q.top < b && q.bottom > t
     }
 }
+fn covers(r: RECT, screen: RECT) -> bool {
+    r.left <= screen.left && r.top <= screen.top && r.right >= screen.right && r.bottom >= screen.bottom
+}
+/// Whether a window's restored place covers its whole monitor. A minimised
+/// full-screen game reports its iconic position as its current rectangle, so
+/// `fullscreen` cannot see it; its placement still remembers covering the
+/// screen. Such windows must not be given a minimise/restore flight path:
+/// the display-mode change is delicate enough without an animation target.
+pub fn fullscreen_when_restored(h: isize) -> bool {
+    unsafe {
+        let w = hwnd(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() {
+            return false;
+        }
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(w, &mut p).is_err() {
+            return false;
+        }
+        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut i).as_bool() && covers(p.rcNormalPosition, i.rcMonitor) {
+            return true;
+        }
+        // A game at a smaller resolution than the desktop does not cover the
+        // monitor on paper, but its window still has no frame: a popup with
+        // neither caption nor sizing border is a full-screen surface, not an
+        // ordinary window to fly to an icon.
+        let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
+        style.contains(WS_POPUP) && !style.contains(WS_CAPTION) && !style.contains(WS_THICKFRAME)
+    }
+}
+/// A full-screen game window, running or minimised: frameless, and its
+/// restored place spans (nearly) the whole monitor. A game at 2560x1440 on
+/// a 2560x1600 screen counts; an ordinary frameless popup does not. While
+/// one exists the shell must not offer its own Alt+Tab at all: switching
+/// to and from an exclusive-full-screen game is native Windows work.
+fn game_place(r: RECT, screen: RECT, style: WINDOW_STYLE, zoomed: bool) -> bool {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (sw, sh) = (screen.right - screen.left, screen.bottom - screen.top);
+    if !(sw > 0 && sh > 0 && w * 100 >= sw * 95 && h * 100 >= sh * 80) {
+        return false;
+    }
+    // Frameless is the usual full-screen surface. But engines differ: some
+    // keep caption/thick-frame bits on a window that still spans the screen
+    // and changes the display mode, and missing those left our own Alt+Tab
+    // intercepting the return. A screen-spanning restored place that is not
+    // a maximised ordinary window counts either way; a maximised app's
+    // restored place is its smaller pre-maximise rectangle, so it does not
+    // trip this.
+    let frameless = style.contains(WS_POPUP) && !style.contains(WS_CAPTION) && !style.contains(WS_THICKFRAME);
+    frameless || !zoomed
+}
+pub fn fullscreen_game(h: isize) -> bool {
+    unsafe {
+        let w = hwnd(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() || !(IsWindowVisible(w).as_bool() || IsIconic(w).as_bool()) {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return false;
+        }
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(w, &mut p).is_err() {
+            return false;
+        }
+        let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(m, &mut i).as_bool() {
+            return false;
+        }
+        let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
+        game_place(p.rcNormalPosition, i.rcMonitor, style, IsZoomed(w).as_bool() || p.flags.contains(WPF_RESTORETOMAXIMIZED))
+    }
+}
+pub fn any_fullscreen_game(hs: &[isize]) -> bool {
+    hs.iter().any(|h| fullscreen_game(*h))
+}
+/// Which window makes a full-screen game "present", for the debug log:
+/// a maximised ordinary app tripping this would silently disable our
+/// Alt+Tab and overlay raising, so the culprit must be nameable.
+pub fn fullscreen_game_window(hs: &[isize]) -> Option<isize> {
+    hs.iter().copied().find(|h| fullscreen_game(*h))
+}
 /// Windows itself says a full-screen game is running.
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
@@ -589,6 +769,17 @@ mod tests {
         assert!(!retry_forward(true, false, 40, 20, false, 0), "the user went somewhere else");
         assert!(!retry_forward(false, false, 20, 20, false, 0), "gone");
         assert!(!retry_forward(true, false, 20, 20, false, 10), "bounded");
+        // Bar-icon click: front at start is our own bar, the game was restored
+        // but not brought forward, so the bar/desktop is still in front.
+        assert!(retry_forward(true, false, 0, 99, true, 3), "restored game, bar still in front");
+    }
+    #[test]
+    fn restored_place_covering_the_screen_is_full_screen() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        assert!(covers(screen, screen));
+        assert!(covers(RECT { left: -8, top: -8, right: 2568, bottom: 1608 }, screen));
+        assert!(!covers(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, screen), "a smaller game resolution restored");
+        assert!(!covers(RECT { left: 100, top: 100, right: 1200, bottom: 900 }, screen));
     }
     #[test]
     fn borderless_maximised_windows_are_not_full_screen() {
@@ -602,6 +793,18 @@ mod tests {
         assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_THICKFRAME, false, screen, screen));
         assert!(!is_fullscreen_window("IslandWindow", WS_POPUP, false, screen, screen));
         assert!(!is_fullscreen_window("Windows.UI.Core.CoreWindow", WS_POPUP, false, screen, screen));
+    }
+    #[test]
+    fn game_place_is_a_frameless_screen_sized_window() {
+        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        // Rocket League: 2560x1440 on a 2560x1600 desktop.
+        assert!(game_place(RECT { left: 0, top: 80, right: 2560, bottom: 1520 }, screen, WS_POPUP, false));
+        assert!(game_place(screen, screen, WS_POPUP, false));
+        assert!(game_place(RECT { left: 0, top: 80, right: 2560, bottom: 1520 }, screen, WS_CAPTION | WS_THICKFRAME, false), "engine keeping frame bits");
+        assert!(!game_place(RECT { left: 0, top: 0, right: 1280, bottom: 800 }, screen, WS_POPUP, false), "ordinary popup");
+        assert!(!game_place(screen, screen, WS_POPUP | WS_CAPTION, true), "maximised framed");
+        assert!(!game_place(screen, screen, WS_POPUP | WS_THICKFRAME, true), "maximised resizable");
+        assert!(!game_place(screen, screen, WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE, true), "maximised app");
     }
     #[test]
     fn click_through_and_overlay_styles() {

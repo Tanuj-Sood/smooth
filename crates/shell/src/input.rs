@@ -965,6 +965,9 @@ impl App {
                 util::run_dialog();
             }
             Key::Desktop => self.show_desktop(),
+            Key::MinimiseAll => self.minimise_all(),
+            Key::RestoreAll => self.restore_all(),
+            Key::Notifications => toggle(self, What::Home),
             Key::Clips => toggle(self, What::Clips),
             Key::Quick => toggle(self, What::Quick(Quick::Main)),
             Key::Tray => {
