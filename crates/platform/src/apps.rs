@@ -15,7 +15,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::{RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_NAME};
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, DestroyIcon, HICON};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
@@ -319,6 +319,9 @@ fn shortcut_file(id: &str) -> Option<String> {
         dirs.push(base.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
         dirs.push(base.join(r"Microsoft\Windows\Start Menu\Programs"));
     }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        dirs.push(PathBuf::from(profile).join("Desktop"));
+    }
     if let Some(programdata) = std::env::var_os("ProgramData") {
         dirs.push(PathBuf::from(programdata).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
@@ -342,7 +345,14 @@ fn shortcut_file(id: &str) -> Option<String> {
             // id or target. Match all three spellings of the same app.
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let id_stem = id.rsplit(['\\', '/']).next().unwrap_or(id).trim_end_matches(".lnk");
-            if aumid.eq_ignore_ascii_case(id) || target.eq_ignore_ascii_case(id) || stem.eq_ignore_ascii_case(id_stem) {
+            // A packaged pin often has no .lnk at all; when one exists its
+            // stem is the display name ("Muse"), which appears inside the
+            // package name ("Facebook.Muse_..."). Match that too.
+            let packaged_stem = id.contains('!') && !stem.is_empty() && id.to_lowercase().contains(&stem.to_lowercase());
+            if id.contains('!') {
+                crate::util::debug_log(&format!("launch shortcut candidate file={file} aumid={aumid} target={target}"));
+            }
+            if aumid.eq_ignore_ascii_case(id) || target.eq_ignore_ascii_case(id) || stem.eq_ignore_ascii_case(id_stem) || packaged_stem {
                 crate::util::debug_log(&format!("launch shortcut file={file} target={target} args={}", prop(&item, &PKEY_Link_Arguments)));
                 return Some(file);
             }
@@ -384,6 +394,9 @@ fn launch_inner(id: &str, admin: bool) -> bool {
     if id.contains('!') && attempt(id, "activate", || activate_packaged(id)) {
         return true;
     }
+    if id.contains('!') && attempt(id, "protocol", || activate_protocol(id)) {
+        return true;
+    }
     if attempt(id, "appsfolder", || crate::util::run(&format!("shell:AppsFolder\\{id}"), "", admin)) {
         return true;
     }
@@ -418,14 +431,20 @@ fn attempt(id: &str, how: &str, go: impl FnOnce() -> bool) -> bool {
         }
     }
     crate::util::debug_log(&format!("launch attempt {how} id={id} called={called} window={window:?}"));
+    if called && window.is_none() {
+        crate::util::debug_log(&format!("launch visible windows {:?}", crate::wins::visible_aumids()));
+    }
     called && window.is_some()
 }
 fn activate_packaged(id: &str) -> bool {
     unsafe {
         let Ok(m) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) else { return false };
-        match m.ActivateApplication(&HSTRING::from(id), w!(""), ACTIVATEOPTIONS(0)) {
+        match m.ActivateApplication(&HSTRING::from(id), PCWSTR::null(), ACTIVATEOPTIONS(0)) {
             Ok(pid) => {
                 crate::util::debug_log(&format!("launch activate id={id} pid={pid}"));
+                // We are not the foreground app; without this grant the new
+                // process may be refused the foreground and hide itself.
+                let _ = AllowSetForegroundWindow(pid);
                 true
             }
             Err(e) => {
@@ -434,6 +453,29 @@ fn activate_packaged(id: &str) -> bool {
             }
         }
     }
+}
+
+/// Some packaged apps surface only through their declared protocol (a bare
+/// `hatch://` link surfaces Muse, per its manifest). Find the protocol in
+/// the package manifest and open it, generically for any packaged app.
+fn activate_protocol(id: &str) -> bool {
+    let Some((family, _)) = id.split_once('!') else { return false };
+    let root = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    for key in reg_keys(HKEY_CURRENT_USER, root) {
+        if !key.to_lowercase().starts_with(&family.to_lowercase()) {
+            continue;
+        }
+        let Some(place) = reg_text(HKEY_CURRENT_USER, &format!("{root}\\{key}"), "PackageRootFolder") else { continue };
+        let Ok(manifest) = std::fs::read_to_string(Path::new(&place).join("AppxManifest.xml")) else { continue };
+        for part in manifest.split("windows.protocol").skip(1) {
+            if let Some(name) = part.split("Protocol Name=\"").nth(1).and_then(|t| t.split('"').next()) {
+                crate::util::debug_log(&format!("launch protocol id={id} scheme={name}"));
+                return crate::util::open(&format!("{name}://"));
+            }
+        }
+    }
+    crate::util::debug_log(&format!("launch protocol id={id} none declared"));
+    false
 }
 
 /// What is pinned to the Windows taskbar, in its order.

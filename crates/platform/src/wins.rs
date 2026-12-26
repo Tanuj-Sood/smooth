@@ -161,7 +161,13 @@ impl Lister {
 /// single-instance app can accept activation, return success, and still
 /// never put a window on screen.
 pub fn window_for_aumid(aumid: &str) -> Option<isize> {
-    Lister::default().list().into_iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid)).map(|w| w.hwnd)
+    let family = aumid.split('!').next().unwrap_or(aumid);
+    Lister::default().list().into_iter().find(|w| w.aumid.eq_ignore_ascii_case(aumid) || w.aumid.split('!').next().is_some_and(|f| f.eq_ignore_ascii_case(family))).map(|w| w.hwnd)
+}
+/// Every visible window's app id, for diagnosing a launch that showed
+/// nothing (debug log only).
+pub fn visible_aumids() -> Vec<String> {
+    Lister::default().list().into_iter().map(|w| format!("{}:{}", w.hwnd, w.aumid)).collect()
 }
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
