@@ -27,6 +27,8 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Fixed
 
+- Minimised windows that run as administrator (Task Manager among them) come back from the bar again, and apps hidden
+  to the tray or packaged as Store apps open from their bar icon instead of doing nothing.
 - Disk, Memory and Processor stay together on the same side of the pill at every bar size. Switching Memory off and
   on no longer exiles it to the far end of the bar, and a file that already has it there is gathered back.
 - Full-screen games get the keyboard entirely, whatever launcher they came from: native Alt+Tab, Win+R and Win+D in game.

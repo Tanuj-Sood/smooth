@@ -171,6 +171,24 @@ pub fn pid(h: HWND) -> u32 {
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
+/// A window a click can actually bring back. One hidden to the tray is not:
+/// activating it does nothing, and the app must be started instead so its
+/// single-instance signal shows it again.
+pub fn usable(h: isize) -> bool {
+    unsafe { exists(h) && (IsWindowVisible(hwnd(h)).as_bool() || IsIconic(hwnd(h)).as_bool()) }
+}
+/// Restore a minimised window. Windows refuses `ShowWindowAsync` for programs
+/// that run as administrator (Task Manager among them): they get the keyboard
+/// but stay minimised. Switching to them is allowed and brings them back.
+fn restore(h: isize) {
+    unsafe {
+        let w = hwnd(h);
+        if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
+            crate::util::earn_foreground();
+            SwitchToThisWindow(w, true);
+        }
+    }
+}
 /// Whether bringing a window forward is worth another try. The window that
 /// was in front when the user chose the target may still be in front simply
 /// because the first request was dropped (a minimised full-screen game at
@@ -194,11 +212,8 @@ pub fn activate(h: isize) {
     let front_at_start = root_owner(foreground());
     let was_iconic = unsafe { IsIconic(hwnd(h)).as_bool() };
     crate::util::debug_log(&format!("activate h={h} iconic={was_iconic} front_at_start={front_at_start}"));
-    unsafe {
-        let w = hwnd(h);
-        if was_iconic {
-            let _ = ShowWindowAsync(w, SW_RESTORE);
-        }
+    if was_iconic {
+        restore(h);
     }
     front(h);
     // A fullscreen game at another resolution takes a moment to come back: the
@@ -225,9 +240,15 @@ pub fn activate(h: isize) {
             unsafe {
                 let w = hwnd(h);
                 if IsIconic(w).as_bool() {
-                    let _ = ShowWindowAsync(w, SW_RESTORE);
+                    // Still minimised after the first ask: an administrator
+                    // window refusing us, whatever the first call reported.
+                    // Switching is the way Windows lets us bring it back.
+                    restore(h);
+                    crate::util::earn_foreground();
+                    SwitchToThisWindow(w, true);
+                } else {
+                    let _ = BringWindowToTop(w);
                 }
-                let _ = BringWindowToTop(w);
             }
             front(h);
         }

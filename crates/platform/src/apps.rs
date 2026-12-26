@@ -301,6 +301,11 @@ fn steam_icon(app: &str, px: i32) -> Option<Pixels> {
 }
 
 pub fn launch(id: &str, admin: bool) -> bool {
+    let ok = launch_inner(id, admin);
+    crate::util::debug_log(&format!("launch id={id} admin={admin} ok={ok}"));
+    ok
+}
+fn launch_inner(id: &str, admin: bool) -> bool {
     if id.starts_with("steam:") {
         return crate::util::open(id);
     }
@@ -313,7 +318,29 @@ pub fn launch(id: &str, admin: bool) -> bool {
         }
         return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
     }
-    crate::util::run(&if direct { id.to_string() } else { format!("shell:AppsFolder\\{id}") }, "", admin)
+    if direct {
+        return crate::util::run(id, "", admin);
+    }
+    // A packaged app is started by its name through the activation manager,
+    // the same door the Start menu uses; `shell:AppsFolder` alone leaves
+    // some of them (and single-instance apps hidden to the tray, which a
+    // fresh start is meant to signal back into view) unopened.
+    if id.contains('!') && activate_packaged(id) {
+        return true;
+    }
+    if crate::util::run(&format!("shell:AppsFolder\\{id}"), "", admin) {
+        return true;
+    }
+    // The name did not start anything: try the program behind it, then the
+    // name itself, before giving up silently.
+    let target = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default();
+    (!target.is_empty() && crate::util::run(&target, "", admin)) || crate::util::open(id)
+}
+fn activate_packaged(id: &str) -> bool {
+    unsafe {
+        let Ok(m) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) else { return false };
+        m.ActivateApplication(&HSTRING::from(id), w!(""), ACTIVATEOPTIONS(0)).is_ok()
+    }
 }
 
 /// What is pinned to the Windows taskbar, in its order.

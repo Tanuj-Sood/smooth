@@ -413,7 +413,10 @@ impl App {
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str) {
-        let w = self.windows_of(id);
+        // Windows hidden to the tray cannot be activated back into view;
+        // starting the app again is what signals a single-instance app to
+        // show itself. A click must never land on a dead window.
+        let w: Vec<isize> = self.windows_of(id).into_iter().filter(|h| wins::usable(*h)).collect();
         // Judge by the live foreground window, not the remembered one: after
         // time in a full-screen game the remembered window can be stale, and
         // a click meant to return to the game must never read as "already in
