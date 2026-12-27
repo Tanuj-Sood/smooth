@@ -1,0 +1,61 @@
+name: pack
+on:
+  push:
+    branches: [muse/smoothxwinrust]
+  pull_request:
+    branches: [muse/development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pack:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Smooth + pack installer
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo build --release --locked -p smooth-shell -p smooth-winrust-pack
+          target\release\smooth.exe --version
+      - name: Checkout WinRust at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: HuhDept/WinRust
+          ref: 2f8823a
+          path: winrust-src
+      - name: Build WinRust Phase 1+2 tools
+        shell: pwsh
+        working-directory: winrust-src
+        run: |
+          cargo build --release --locked -p rust-explorer -p wiztree -p photoview -p rtaskmgr-win32 -p rs-du -p rust-settings
+          cargo build --release --locked --manifest-path plugins/rust-search/Cargo.toml
+      - name: Stage pack
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pack-out/tools, pack-out/licences | Out-Null
+          Copy-Item target/release/smooth.exe pack-out/
+          Copy-Item target/release/smoothxwinrust-setup.exe pack-out/
+          Copy-Item pack/manifest.toml, pack/THIRD-PARTY.md pack-out/
+          Copy-Item LICENSE pack-out/licences/
+          Copy-Item winrust-src/LICENSE-MIT pack-out/licences/LICENSE-MIT-WinRust
+          $tools = 'rust-explorer','wiztree','photoview','rtaskmgr-win32','rs-du','rust-settings'
+          foreach ($t in $tools) { Copy-Item "winrust-src/target/release/$t.exe" pack-out/tools/ }
+          Copy-Item winrust-src/plugins/rust-search/target/release/rs.exe pack-out/tools/
+          Copy-Item winrust-src/plugins/rust-search/target/release/rs-launcher.exe pack-out/tools/
+          Get-ChildItem pack-out -Recurse -File | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.FullName.Substring((Resolve-Path pack-out).Path.Length + 1))"
+          } | Set-Content pack-out/SHA256SUMS
+          Compress-Archive -Path pack-out/* -DestinationPath smoothxwinrust-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoothxwinrust-pack
+          path: smoothxwinrust-x64.zip
