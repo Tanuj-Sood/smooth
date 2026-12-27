@@ -29,7 +29,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: HuhDept/WinRust
-          ref: 2f8823a
+          ref: 2f8823a0e900e64c2d295ff2504c4416e36c9b4d
+          fetch-depth: 0
           path: winrust-src
       - name: Build WinRust Phase 1+2 tools
         shell: pwsh
