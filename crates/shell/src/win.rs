@@ -89,6 +89,12 @@ pub fn set_min_rects(monitor: isize, rects: Vec<MinRect>) {
     });
 }
 fn min_rect(window: isize) -> Option<(i16, i16, i16, i16)> {
+    // Never answer for a window that covers its screen when restored (a
+    // full-screen game): its return involves a display-mode change, and a
+    // flight-to-icon target can leave it restored but not in front.
+    if smooth_platform::wins::fullscreen_when_restored(window) {
+        return None;
+    }
     MIN_RECTS.with_borrow(|all| all.values().flatten().find(|(w, _)| *w == window).map(|(_, r)| *r))
 }
 
@@ -237,7 +243,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             _ if m == shell && shell != 0 && w.0 == 5 => {
                 if l.0 != 0 {
                     let info = l.0 as *mut (isize, [i16; 4]);
-                    if let Some((left, top, right, bottom)) = min_rect((*info).0) {
+                    let answer = min_rect((*info).0);
+                    smooth_platform::util::debug_log(&format!("minrect h={} answer={answer:?}", (*info).0));
+                    if let Some((left, top, right, bottom)) = answer {
                         (*info).1 = [left, top, right, bottom];
                         return LRESULT(1);
                     }

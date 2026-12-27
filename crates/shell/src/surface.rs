@@ -700,7 +700,7 @@ impl Page {
         }
         let Some((p, r, q)) = p.and_then(|p| self.spot(p).map(|s| (p, s.r, s.glow.unwrap_or(10.0)))) else { return Ok(()) };
         let k = cx.scale;
-        let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (2.0 * k).round(), cx.st.pal.text);
+        let make = |w: f32, h: f32| Frame::new(cx.gfx, (w, h), (smooth_core::tokens::state::FOCUS_RING * k).round(), cx.st.pal.text);
         match p {
             Place::Chrome(_) => {
                 if self.focus.is_none() {

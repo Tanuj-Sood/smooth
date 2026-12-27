@@ -9,6 +9,20 @@ use serde_json::Value;
 const MAX_LINES: usize = 1_000;
 const MAX_LINE_CHARS: usize = 240;
 
+/// How far through a track, 0–1, for the progress ring in the pill.
+pub fn progress(position: f64, duration: f64, elapsed: f64, playing: bool) -> f32 {
+    if duration <= 0.0 {
+        return 0.0;
+    }
+    let at = if playing { position + elapsed.max(0.0) } else { position };
+    (at / duration).clamp(0.0, 1.0) as f32
+}
+
+/// Whether a program using the microphone is Discord, from its path or id.
+pub fn is_discord(program: &str) -> bool {
+    program.to_lowercase().contains("discord")
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lyrics {
     /// `(seconds from the start, words)`, oldest first.
@@ -104,6 +118,16 @@ fn stamp(s: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn progress_and_discord_detection() {
+        assert_eq!(progress(30.0, 120.0, 0.0, true), 0.25);
+        assert_eq!(progress(30.0, 120.0, 30.0, true), 0.5);
+        assert_eq!(progress(30.0, 120.0, 30.0, false), 0.25, "paused does not advance");
+        assert_eq!(progress(999.0, 120.0, 0.0, true), 1.0);
+        assert_eq!(progress(30.0, 0.0, 0.0, true), 0.0, "streams have no ring");
+        assert!(is_discord(r"C:\Users\x\AppData\Local\Discord\app-1.0\Discord.exe"));
+        assert!(!is_discord(r"C:\Program Files\Zoom\Zoom.exe"));
+    }
     #[test]
     fn reads_synced_lyrics_and_finds_the_line() {
         let l = from_lrclib(r#"{"syncedLyrics":"[ar:Someone]\n[00:05.50]First line\n[00:10.00][00:20.00]Again\n[00:15.25]Middle","plainLyrics":"First line"}"#).unwrap();

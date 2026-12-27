@@ -21,7 +21,9 @@ pub mod stash;
 pub mod store;
 pub mod tasks;
 pub mod toast;
+pub mod tokens;
 pub mod usage;
+pub mod voice;
 pub mod widgets;
 
 pub use smooth_shapes::{color, geom, rect, Rect};

@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, keys, media, net, notify, power, privacy, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -118,8 +118,17 @@ impl App {
                 }
             }
             Act::Window(h) => {
+                // Clicking a window in the Alt+Tab switcher must end the
+                // switcher first. Leaving it open meant releasing Alt fired
+                // SwitchDone and activated the keyboard selection on top of
+                // the click — two activations fighting, which a full-screen
+                // game changing display mode lost for several tries after.
+                if self.panel() == Some(&What::Switcher) {
+                    util::debug_log(&format!("switcher click h={h}"));
+                    self.end_switch();
+                }
                 self.close(false);
-                wins::activate(h);
+                self.bring_forward(h);
             }
             Act::CloseWindow(h) => {
                 wins::close(h);
@@ -291,6 +300,18 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.dirty |= topic::SOUND;
             }
+            Act::MicMute => {
+                if let Some(m) = &mut self.st.sound.mic_muted {
+                    *m ^= true;
+                }
+                let _ = self.to.audio.send(audio::Cmd::ToggleMicMute);
+                self.dirty |= topic::SOUND;
+            }
+            Act::Camera(allowed) => {
+                privacy::set_camera(allowed);
+                self.st.in_use.camera_allowed = allowed;
+                self.dirty |= topic::VIEW;
+            }
             Act::MuteApp(exe, on) => {
                 for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
                     s.muted = on;
@@ -401,9 +422,18 @@ impl App {
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str) {
-        let w = self.windows_of(id);
-        let front = w.iter().position(|h| *h == self.st.active);
+        // Windows hidden to the tray cannot be activated back into view;
+        // starting the app again is what signals a single-instance app to
+        // show itself. A click must never land on a dead window.
+        let w: Vec<isize> = self.windows_of(id).into_iter().filter(|h| wins::usable(*h)).collect();
+        // Judge by the live foreground window, not the remembered one: after
+        // time in a full-screen game the remembered window can be stale, and
+        // a click meant to return to the game must never read as "already in
+        // front, put it away".
+        let live = wins::root_owner(wins::foreground());
+        let front = w.iter().position(|h| wins::root_owner(*h) == live);
         let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
+        util::debug_log(&format!("bar click id={id} windows={w:?} live_front={live} front={front:?} away={away}"));
         let Some(first) = w.first().copied() else {
             return self.launch(id.to_string(), false);
         };
@@ -417,12 +447,12 @@ impl App {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
+                self.bring_forward(*w.last().unwrap());
             }
             None => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(first);
+                self.bring_forward(first);
             }
         }
     }
@@ -430,6 +460,27 @@ impl App {
         self.expect();
         self.close(false);
         self.starts(&id);
+        // Some packaged apps never surface while Smooth is in the way at
+        // all — not via any launch door, and not even via a desktop
+        // double-click while Smooth runs; quitting Smooth makes the same
+        // shortcut work. So for a packaged launch, step aside exactly as
+        // for a full-screen game: overlays vanish, the fake tray host and
+        // keyboard hook stop, the real taskbar comes back, and only then
+        // is the app launched. Take over again a few seconds later, once
+        // its window exists (activating an existing window was never the
+        // problem). This also leaves a window where a desktop double-click
+        // works, so the user is never locked out of the app.
+        if id.contains('!') && !admin && !self.game {
+            util::debug_log(&format!("launch step-aside for packaged id={id}"));
+            self.launch_aside = true;
+            for s in &self.screens {
+                s.vanish(true);
+            }
+            keys::stop();
+            tray::stop();
+            taskbar::give_back(Duration::from_millis(500));
+            self.after(Tick::LaunchRestore, 9000);
+        }
         util::thread("launch", move || {
             apps::launch(&id, admin);
         });

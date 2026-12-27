@@ -265,6 +265,15 @@ mod tests {
     }
 
     #[test]
+    fn reduced_motion_covers_every_token() {
+        let m = Motion { reduced: true, ..Default::default() };
+        assert!(m.panel().is_none() && m.retreat().is_none() && m.follow().is_none());
+        assert!(m.emerge(1.0).is_none() && m.sink().is_none() && m.bounce().is_none());
+        assert!(m.swing().is_none() && m.feedback().is_none());
+        assert_eq!(m.content_in(), Duration::ZERO);
+        assert_eq!(m.popover(), Duration::ZERO);
+    }
+    #[test]
     fn reduced_motion_is_instant() {
         let m = Motion { reduced: true, ..Default::default() };
         assert!(m.panel().is_none() && m.content_in().is_zero());

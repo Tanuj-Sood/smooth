@@ -1,0 +1,57 @@
+# Smooth X WinRust pack manifest. One installer, separate processes inside.
+# Smooth owns taskbar/Start/Alt+Tab/hooks/tray/genie. WinRust tools run beside it.
+[smooth]
+branch = "muse/smoothxwinrust"
+base_commit = "7f9aebbb07289d590507aa823d802f04fcad6bd6"
+
+[winrust]
+repo = "https://github.com/HuhDept/WinRust"
+pinned_commit = "2f8823a"
+licence = "MIT"
+build = "cargo build --release --locked -p rust-explorer -p wiztree -p photoview -p rtaskmgr-win32 -p rs-du -p rust-settings"
+search_build = "cargo build --release --locked --manifest-path plugins/rust-search/Cargo.toml"
+
+# Phase 1: on-demand, ~0 resident RAM, changes nothing in Windows.
+[[tools]]
+name = "rust-explorer.exe"
+phase = 1
+note = "File manager app mode only. Never --desktop (shell mode is Phase 3, excluded)."
+
+[[tools]]
+name = "wiztree.exe"
+phase = 1
+note = "Disk map. Unelevated walk fallback; MFT completeness needs admin, never auto-elevate."
+
+[[tools]]
+name = "photoview.exe"
+phase = 1
+note = "Open-with only. No HKLM association; per-user opt-in only."
+
+[[tools]]
+name = "rtaskmgr-win32.exe"
+phase = 1
+note = "Viewer only, no IFEO redirect. Speed page admin-gated by upstream; debloat.exe NOT shipped so security-weakening switches stay unavailable."
+
+[[tools]]
+name = "rs-du.exe"
+phase = 1
+note = "Disk cleaner helper beside task manager."
+
+# Phase 2: adapted, Smooth search stays primary.
+[[tools]]
+name = "rust-settings.exe"
+phase = 2
+note = "Live wallpaper off by default upstream; rs-wallpaper.exe NOT shipped, so it stays off."
+
+[[tools]]
+name = "rs.exe"
+phase = 2
+note = "File search service. SYSTEM boot tasks + Windows Search disable are installer/admin actions: NOT done by per-user pack. Needs explicit approval + restore point."
+
+[[tools]]
+name = "rs-launcher.exe"
+phase = 2
+note = "Alt+Space file search only. shortcuts.txt sets search.win_s=none, search.run=none so Smooth Win keys win."
+
+[excluded]
+forever = ["purge", "topbar", "ReShell", "mods", "mod-store", "SYSTEM-auto-update", "debloat-silent", "wintools-IFEO", "rust-explorer-shell-mode"]

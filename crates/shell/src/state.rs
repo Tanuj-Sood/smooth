@@ -200,6 +200,8 @@ pub enum Act {
     Disconnect,
     Output(String),
     Mute,
+    MicMute,
+    Camera(bool),
     MuteApp(String, bool),
     Mode(os::power::Mode),
     Plan(u128),
@@ -334,6 +336,7 @@ pub enum Pill {
     Code,
     Device,
     Timer,
+    Voice,
     Media,
     Next(usize),
     Idle,
@@ -587,6 +590,8 @@ impl State {
             Pill::Device
         } else if self.timer.is_some() {
             Pill::Timer
+        } else if self.voice() {
+            Pill::Voice
         } else if self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
         } else if let Some(i) = self.next_event() {
@@ -635,6 +640,12 @@ impl State {
         v
     }
     /// The lyric line for the current position, if lyrics are on and loaded.
+    /// Discord is in a voice call: it holds the microphone. Who is speaking
+    /// is Discord's to tell, and it only tells registered apps the user has
+    /// authorised, so the pill says the honest part: in call, mic live or muted.
+    pub fn voice(&self) -> bool {
+        self.cfg.bar.voice_pill && (self.sound.discord_voice || self.in_use.microphone.iter().any(|p| smooth_core::lyrics::is_discord(p)))
+    }
     pub fn lyric(&self) -> Option<&str> {
         if !self.cfg.home.lyrics {
             return None;

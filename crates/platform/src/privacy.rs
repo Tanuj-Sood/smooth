@@ -5,11 +5,18 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InUse {
     /// Program paths or app ids.
     pub microphone: Vec<String>,
     pub camera: Vec<String>,
+    /// Windows lets programs use the camera at all.
+    pub camera_allowed: bool,
+}
+impl Default for InUse {
+    fn default() -> Self {
+        Self { microphone: vec![], camera: vec![], camera_allowed: true }
+    }
 }
 const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
 
@@ -45,6 +52,16 @@ fn using(what: &str) -> Vec<String> {
     out
 }
 
+pub fn camera_allowed() -> bool {
+    crate::util::reg_text(HKEY_CURRENT_USER, &format!(r"{STORE}\webcam"), "Value").is_none_or(|v| v.eq_ignore_ascii_case("Allow"))
+}
+/// The same switch as Settings, Privacy, Camera, for this user.
+pub fn set_camera(allowed: bool) {
+    for what in ["webcam", r"webcam\NonPackaged"] {
+        let _ = crate::util::reg_set_text(HKEY_CURRENT_USER, &format!(r"{STORE}\{what}"), "Value", if allowed { "Allow" } else { "Deny" });
+    }
+}
+
 /// Reports now and on every change; sleeps in between.
 pub fn watch(post: Post<InUse>) {
     crate::util::thread("privacy", move || unsafe {
@@ -58,7 +75,7 @@ pub fn watch(post: Post<InUse>) {
             if RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_err() {
                 return;
             }
-            let now = InUse { microphone: using("microphone"), camera: using("webcam") };
+            let now = InUse { microphone: using("microphone"), camera: using("webcam"), camera_allowed: camera_allowed() };
             if now != last {
                 last = now.clone();
                 post(now);
