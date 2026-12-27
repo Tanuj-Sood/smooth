@@ -28,6 +28,15 @@ jobs:
           ref: 2f8823a0e900e64c2d295ff2504c4416e36c9b4d
           fetch-depth: 0
           path: winrust-src
+      - name: Detach rust-search from the Smooth workspace
+        shell: pwsh
+        run: |
+          $m = 'winrust-src/plugins/rust-search/Cargo.toml'
+          if (-not (Select-String -Path $m -Pattern '^\[workspace\]' -Quiet)) {
+            Add-Content $m "`n[workspace]"
+          }
+          cargo metadata --no-deps --format-version 1 --manifest-path $m | Out-Null
+          if ($LASTEXITCODE) { throw 'rust-search manifest still not detached' }
       - name: Check Rust toolchain (MSVC, >= 1.95)
         shell: pwsh
         run: |
