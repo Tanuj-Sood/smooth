@@ -5,6 +5,20 @@ those who use Smooth: what they will notice, in plain words.
 
 ## Unreleased
 
+### Fixed
+
+- Launch step-aside now happens only for packaged apps proven to need it (Muse), not every
+  packaged app: MSI Centre and friends launch normally again. After a step-aside, Smooth
+  verifies Explorer's taskbar is really hidden and retries until it is, instead of sometimes
+  leaving two taskbars.
+
+### Added
+
+- Dynamic island (Settings → Bar, off by default): the pill can live at the top centre of the
+  screen instead of in the bar, carrying the same music, lyrics, notifications, volume and
+  timers. It is the same pill in a new place — no extra process, no polling, and it still
+  steps aside for full-screen games.
+
 ### Changed
 
 - Design tokens now drive the shell: one 4px spacing ramp, one type scale, semantic colour roles

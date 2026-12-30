@@ -557,6 +557,11 @@ impl Overlay {
     /// The part between the middle of an island and the edge of the screen. It belongs to the island
     /// too: the edge is easy to hit, and the pointer is there when it has called the bar.
     fn to_the_edge(&self, st: &State, r: Rect) -> Rect {
+        // The dynamic island floats at the top; it must not claim the
+        // whole column down to the bar edge as its click area.
+        if st.cfg.bar.dynamic_island && r.y <= layout::MARGIN + 1.0 && (r.cx() - self.ctx.w / 2.0).abs() <= 1.0 {
+            return r;
+        }
         match st.cfg.bar.edge {
             Edge::Bottom => rect(r.x, r.cy(), r.w, self.ctx.h - r.cy()),
             Edge::Top => rect(r.x, 0.0, r.w, r.cy()),
@@ -654,6 +659,7 @@ impl Overlay {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let x = from.unwrap_or(self.ctx.w / 2.0);
         let dy = if st.cfg.bar.edge == Edge::Bottom { 76.0 } else { -76.0 } * self.scale;
+        let dy_of = |i: Island| if st.cfg.bar.dynamic_island && i == Island::Pill { -76.0 * self.scale } else { dy };
         // The pill alone comes out from below itself.
         let far = |r: Rect| if self.alone { 0.0 } else { (r.x - x).max(x - r.right()).max(0.0) };
         let list: Vec<_> = self.bar.iter().filter_map(|(i, s)| Some((*i, s, &self.carriers.iter().find(|c| c.0 == *i)?.1, which(*i)?))).collect();
@@ -670,12 +676,12 @@ impl Overlay {
                 }
                 // What grows from less swings further, so the place of the pointer stands out.
                 let near = (1.0 - f / 600.0).max(0.0);
-                c.enter(Away { x: pull, y: dy, scale: 0.66 - 0.36 * near }, motion.emerge(near), after, motion.content_out())
+                c.enter(Away { x: pull, y: dy_of(i), scale: 0.66 - 0.36 * near }, motion.emerge(near), after, motion.content_out())
             } else {
                 // The furthest go first, the last one is where the pointer was.
                 let after = motion.wave((last - f) * 0.4);
                 longest = longest.max(after);
-                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.72 }, motion.sink(), after, motion.popover())
+                c.leave(Away { x: pull * 0.6, y: dy_of(i), scale: 0.72 }, motion.sink(), after, motion.popover())
             };
         }
         longest + motion.popover()
@@ -731,7 +737,13 @@ impl Overlay {
     /// An island rises to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
         let Some(s) = self.surface(Slot::Bar(i)).filter(|s| i != Island::Apps && (!up || matches!(s.what, What::Island(_)))) else { return };
-        let dy = if st.cfg.bar.edge == Edge::Bottom { -3.0 } else { 3.0 } * self.scale;
+        let dy = if st.cfg.bar.dynamic_island && i == Island::Pill {
+            3.0
+        } else if st.cfg.bar.edge == Edge::Bottom {
+            -3.0
+        } else {
+            3.0
+        } * self.scale;
         let _ = s.glass.lift(if up && !motion.reduced { dy.round() } else { 0.0 }, motion.follow());
     }
     /// Would something of this size show here, with the pointer there on the desktop?

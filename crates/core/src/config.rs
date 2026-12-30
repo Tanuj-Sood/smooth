@@ -202,6 +202,9 @@ pub struct Bar {
     pub voice_pill: bool,
     /// The current lyric line in the pill, when lyrics are on at all.
     pub lyrics_line: bool,
+    /// The pill lives at the top centre as a dynamic island instead of in
+    /// the bar. Same pill, same news; no extra process or polling.
+    pub dynamic_island: bool,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
@@ -259,6 +262,15 @@ pub struct Alerts {
 /// paths and D3D-fullscreen reports, so an Epic game kept the hook and ate
 /// Win+R / Win+D / Alt+Tab.) A full-screen video steps aside too: native
 /// Windows keys there are the right behaviour anyway.
+/// Packaged apps known to never surface while Smooth is in the way, so
+/// launching one steps Smooth aside first. Only apps proven to need it:
+/// stepping aside for every packaged app broke normal ones (MSI Centre
+/// opened a small non-closable window over the returned taskbar, and the
+/// restore did not always re-hide it, leaving two taskbars).
+pub fn needs_launch_step_aside(id: &str) -> bool {
+    id.starts_with("Facebook.Muse_") && id.contains('!')
+}
+
 pub fn step_aside_for_game(enabled: bool, front_fullscreen: bool, covered: bool, d3d_fullscreen: bool) -> bool {
     enabled && (front_fullscreen || covered && d3d_fullscreen)
 }
@@ -376,6 +388,7 @@ impl Default for Bar {
             animate_from_icons: false,
             voice_pill: false,
             lyrics_line: true,
+            dynamic_island: false,
             pins: None,
             hidden_apps: vec![],
             icons: BTreeMap::new(),
@@ -573,6 +586,15 @@ mod tests {
         // A trio already together keeps the order it was arranged in.
         let c = Config::parse("[bar]\norder = [\"cpu\", \"memory\", \"disk\", \"status\", \"pill\", \"apps\"]\n");
         assert_eq!(c.bar.order, [Cpu, Memory, Disk, Status, Pill, Apps]);
+    }
+    #[test]
+    fn launch_step_aside_only_for_apps_proven_to_need_it() {
+        assert!(needs_launch_step_aside("Facebook.Muse_8xx8rvfyw5nnt!App"));
+        // MSI Centre and other packaged apps launch normally.
+        assert!(!needs_launch_step_aside("9426MICRO-STARINTERNATION.MSICenter_kzh8wxbdkxb8p!App"));
+        assert!(!needs_launch_step_aside("Microsoft.WindowsStore_8wekyb3d8bbwe!App"));
+        assert!(!needs_launch_step_aside("Facebook.Muse"));
+        assert!(!Config::default().bar.dynamic_island, "dynamic island is opt-in");
     }
     #[test]
     fn updates_are_manual_only() {

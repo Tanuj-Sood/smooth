@@ -194,6 +194,8 @@ pub struct App {
     rebuild_pending: bool,
     /// Stepped aside so a packaged app can surface without us in the way.
     pub launch_aside: bool,
+    /// Cover retries left while re-hiding Explorer's taskbar after a launch step-aside.
+    pub cover_tries: u8,
     /// Windows Win+D minimised, to bring back on the next Win+D.
     desktop_hidden: Vec<isize>,
     visible: bool,
@@ -299,6 +301,7 @@ impl App {
             nobody_since: None,
             rebuild_pending: false,
             launch_aside: false,
+            cover_tries: 0,
             desktop_hidden: vec![],
             visible: true,
             listening: false,
@@ -580,8 +583,22 @@ impl App {
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => {
-                if !self.game_present && !self.launch_aside {
-                    taskbar::cover();
+                if !self.game && !self.launch_aside && self.st.cfg.general.replace_taskbar && !self.run.trial {
+                    // Verify, do not assume: the hide job is queued behind
+                    // Explorer answers, so one cover can run before the
+                    // note exists and do nothing, leaving two taskbars.
+                    if taskbar::explorer_visible() {
+                        taskbar::hide();
+                        taskbar::cover();
+                        if self.cover_tries > 0 {
+                            self.cover_tries -= 1;
+                            self.after(Tick::Cover, 700);
+                        } else {
+                            util::debug_log("cover: explorer taskbar still visible after retries");
+                        }
+                    } else {
+                        self.cover_tries = 0;
+                    }
                 }
             }
             Tick::LaunchRestore => {
@@ -591,6 +608,14 @@ impl App {
                     s.vanish(false);
                 }
                 self.take_over();
+                if !self.game && self.st.cfg.general.replace_taskbar && !self.run.trial {
+                    // take_over skips hiding while a maximised window trips
+                    // game-present detection; after a launch step-aside the
+                    // real taskbar must still go, or there are two.
+                    taskbar::hide();
+                    self.cover_tries = 10;
+                    self.after(Tick::Cover, 500);
+                }
                 self.look_around();
             }
             Tick::Tip => self.show_tip(),
@@ -1280,6 +1305,7 @@ impl App {
         }
         if on && g.replace_taskbar && !self.game_present {
             taskbar::hide();
+            self.cover_tries = 10;
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));

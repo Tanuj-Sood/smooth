@@ -85,6 +85,11 @@ pub fn finish(time: Duration) -> bool {
 /// It is being given back, so nobody may hide it again.
 static RETURNED: AtomicBool = AtomicBool::new(false);
 
+/// Is Explorer's own taskbar actually on screen right now?
+pub fn explorer_visible() -> bool {
+    explorer_bars().into_iter().any(|h| unsafe { IsWindowVisible(h).as_bool() })
+}
+
 pub fn hidden() -> bool {
     note().exists()
 }

@@ -18,7 +18,8 @@ pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
-    let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
+    let dynamic = st.cfg.bar.dynamic_island;
+    let mut items: Vec<_> = order.iter().filter(|i| !(dynamic && **i == Island::Pill)).map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
     // The apps take what the others leave.
     let n = st.tasks.len();
     loop {
@@ -59,7 +60,18 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         // Panels grow away from the edge.
         (p.kind, rect(p.x, if bottom { line + rest / 2.0 - h } else { line - rest / 2.0 }, p.w, h))
     };
-    placed.into_iter().map(place).collect()
+    let mut out: Vec<_> = placed.into_iter().map(place).collect();
+    if dynamic {
+        // The pill leaves the row and floats at the top centre; a panel
+        // grown from it opens downward from there. Same surface, same
+        // news — only its place changes.
+        let (w, h) = match grown {
+            Some((Island::Pill, s)) => s,
+            _ => bar::size(st, sh, *ctx, Island::Pill),
+        };
+        out.push((Island::Pill, rect(((ctx.w - w) / 2.0).round(), MARGIN, w, h)));
+    }
+    out
 }
 
 /// A panel of size `s` that floats next to `from`, away from the edge.
@@ -125,6 +137,22 @@ mod tests {
             let (first, last) = (v[0].1, v[v.len() - 1].1);
             assert!(first.x >= MARGIN && (first.x - (w - last.right())).abs() <= 1.0, "{first:?} {last:?} on {w}");
         }
+    }
+    #[test]
+    fn dynamic_island_floats_top_centre_and_leaves_the_row() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(2560.0, 1600.0);
+        st.cfg.bar.dynamic_island = true;
+        let v = islands(&st, &sh, &mut ctx, None);
+        let pill = v.iter().find(|i| i.0 == Island::Pill).unwrap().1;
+        assert_eq!(pill.y, MARGIN);
+        assert!((pill.cx() - 1280.0).abs() <= 1.0, "{pill:?}");
+        // The rest of the bar stays at the bottom edge.
+        assert!(v.iter().filter(|i| i.0 != Island::Pill).all(|i| i.1.bottom() > 1500.0));
+        // A panel grown from the island opens downward from the top.
+        let v = islands(&st, &sh, &mut ctx, Some((Island::Pill, (456.0, 700.0))));
+        let pill = v.iter().find(|i| i.0 == Island::Pill).unwrap().1;
+        assert_eq!((pill.y, pill.w, pill.h), (MARGIN, 456.0, 700.0));
     }
     #[test]
     fn panels_and_menus_stay_on_the_screen() {

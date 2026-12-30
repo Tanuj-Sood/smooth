@@ -470,7 +470,7 @@ impl App {
         // its window exists (activating an existing window was never the
         // problem). This also leaves a window where a desktop double-click
         // works, so the user is never locked out of the app.
-        if id.contains('!') && !admin && !self.game {
+        if smooth_core::config::needs_launch_step_aside(&id) && !admin && !self.game {
             util::debug_log(&format!("launch step-aside for packaged id={id}"));
             self.launch_aside = true;
             for s in &self.screens {
