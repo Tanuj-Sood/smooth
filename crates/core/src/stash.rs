@@ -10,19 +10,25 @@ use std::time::{Duration, Instant, SystemTime};
 /// The clipboard can report the same capture more than once. Use the stash's
 /// content identity, never a global cooldown that would swallow different shots.
 #[derive(Default)]
-pub struct ShotOffers(Option<(u64, Instant)>);
+pub struct ShotOffers {
+    offered: Vec<(u64, Instant)>,
+    last: Option<Instant>,
+}
 
 impl ShotOffers {
     pub fn accept(&mut self, id: u64, now: Instant) -> bool {
-        if self.0.is_some_and(|(last, at)| last == id && now.saturating_duration_since(at) < Duration::from_millis(1250)) {
+        // Two different captures can arrive while a duplicate of the first is still on its way.
+        self.offered.retain(|&(_, at)| now.saturating_duration_since(at) < Duration::from_millis(1250));
+        if self.offered.iter().any(|&(last, _)| last == id) {
             return false;
         }
-        self.0 = Some((id, now));
+        self.offered.push((id, now));
+        self.last = Some(now);
         true
     }
 
     pub fn recent(&self, now: Instant) -> bool {
-        self.0.is_some_and(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(5))
+        self.last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(5))
     }
 }
 
@@ -122,7 +128,7 @@ impl StashItem {
     fn words(&self) -> String {
         const FAR: usize = 20_000;
         let mut t = match &self.kind {
-            StashKind::Text(t) => t.chars().take(FAR).collect(),
+            StashKind::Text(t) => t[..t.char_indices().nth(FAR).map_or(t.len(), |c| c.0)].to_string(),
             StashKind::Files(f) => f.iter().flat_map(|f| [f.as_str(), "\n"]).collect(),
             StashKind::Code { code, from } => format!("{code}\n{from}\ncode\n{}", tr("Code")),
             StashKind::Image(_) => String::new(),
@@ -193,6 +199,65 @@ pub fn read_text(lines: &[String]) -> String {
         (0..c.len()).filter(|&i| !(c[i] == ' ' && sign(c[i - 1]) && sign(c[i + 1]))).map(|i| c[i]).collect::<String>()
     };
     lines.iter().map(joined).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\r\n")
+}
+
+/// Identity used in the stash's picture folder names.
+pub fn picture_sum(w: u32, h: u32, bgra: &[u8]) -> u64 {
+    let (chunks, tail) = bgra.as_chunks::<8>();
+    let mix = |sum: u64, chunk: &[u8; 8]| (sum.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let sum = chunks.iter().fold(w as u64 * 31 + h as u64, mix);
+    // An odd number of BGRA pixels leaves four bytes. The original hash ignored
+    // them, so a different last pixel could reuse the saved copy of another picture.
+    if tail.is_empty() {
+        sum
+    } else {
+        let mut last = [0; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        mix(sum, &last)
+    }
+}
+
+#[cfg(test)]
+mod picture_sum_tests {
+    use super::*;
+
+    #[test]
+    fn different_final_pixels_get_different_stash_entries() {
+        let a = [0, 0, 255, 255];
+        let b = [255, 0, 0, 255];
+        let mut stash = Stash::default();
+        let item = |pixels: &[u8]| StashKind::Image(format!("{:016x}/Picture.png", picture_sum(1, 1, pixels)));
+        stash.push(item(&a), 1, None);
+        let first = stash.items[0].id;
+        stash.push(item(&b), 2, None);
+        assert_eq!(stash.items.len(), 2, "different pixels must not reuse the same picture path");
+        let second = stash.items[0].id;
+        assert_ne!(second, first);
+        let mut offers = ShotOffers::default();
+        let now = Instant::now();
+        assert!(offers.accept(first, now));
+        assert!(offers.accept(second, now + Duration::from_millis(140)), "different captures are never coalesced by the preview");
+        stash.push(item(&a), 3, None);
+        assert_eq!(stash.items.len(), 2, "an identical picture still deduplicates");
+        assert_eq!(stash.items[0].id, first);
+    }
+
+    #[test]
+    fn last_pixel_of_a_larger_odd_picture_is_part_of_its_identity() {
+        let a = [0, 0, 0, 255, 20, 30, 40, 255, 50, 60, 70, 255];
+        for i in 8..12 {
+            let mut b = a;
+            b[i] -= 1;
+            assert_ne!(picture_sum(3, 1, &a), picture_sum(3, 1, &b), "byte {i} must count");
+        }
+    }
+
+    #[test]
+    fn existing_even_picture_names_do_not_change() {
+        let bytes = [0, 0, 0, 255, 20, 30, 40, 255];
+        let old = (63u64.rotate_left(5) ^ u64::from_le_bytes(bytes)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        assert_eq!(picture_sum(2, 1, &bytes), old);
+    }
 }
 
 /// Is this file a picture, by its name?
@@ -319,7 +384,14 @@ impl Stash {
     }
     /// Pinned things survive.
     pub fn clear(&mut self) -> Vec<String> {
-        let (keep, gone) = std::mem::take(&mut self.items).into_iter().partition(|i| i.pinned);
+        self.clear_if(|_| true)
+    }
+    /// The same with only some of them: what somebody was looking at.
+    pub fn clear_those(&mut self, ids: &[u64]) -> Vec<String> {
+        self.clear_if(|i| ids.contains(&i.id))
+    }
+    fn clear_if(&mut self, goes: impl Fn(&StashItem) -> bool) -> Vec<String> {
+        let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| !i.pinned && goes(i));
         self.items = keep;
         images(&gone)
     }
@@ -397,6 +469,24 @@ mod tests {
         assert!(offers.accept(2, at(1910)));
         assert!(offers.recent(at(1920)));
         assert!(!offers.recent(at(6910)));
+    }
+
+    #[test]
+    fn a_late_duplicate_cannot_replace_a_newer_screenshot() {
+        let mut offers = ShotOffers::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(offers.accept(1, now));
+        assert!(offers.accept(2, at(500)));
+        assert!(!offers.accept(1, at(900)), "the first capture is still in its own duplicate window");
+        assert!(!offers.accept(2, at(1000)));
+        // A new copy of the first capture outside its original window is welcome.
+        assert!(offers.accept(1, at(1250)));
+        assert!(!offers.accept(2, at(1690)));
+        assert!(!offers.accept(1, at(2000)));
+        assert!(offers.recent(at(6249)));
+        assert!(!offers.recent(at(6250)), "rejected duplicate offers do not prolong the notification window");
+        assert!(offers.accept(2, at(6250)));
     }
 
     fn text(t: &str) -> StashKind {
@@ -558,6 +648,20 @@ mod tests {
         assert!(!kept.contains("111222") && kept.contains("333444") && s.items.len() == 3, "{kept}");
         assert_eq!(serde_json::from_str::<Stash>(&kept).unwrap().next, 3, "the next one gets a number of its own");
         assert!(s.forget_codes() && !s.forget_codes() && s.items.len() == 2);
+    }
+    #[test]
+    fn only_what_was_found_is_cleared() {
+        let mut s = Stash::default();
+        for (n, t) in ["red car", "red house", "blue car"].into_iter().enumerate() {
+            s.push(text(t), n as i64, None);
+        }
+        s.push(StashKind::Image("red.png".into()), 3, None);
+        s.items.iter_mut().find(|i| i.kind == text("red house")).unwrap().pinned = true;
+        let red = s.find("red", Sort::Texts);
+        assert_eq!((red.len(), s.clear_those(&red).len()), (2, 0));
+        assert_eq!(s.items.iter().map(|i| i.line()).collect::<Vec<_>>(), ["", "blue car", "red house"], "what was not on the list stays, and so does what is pinned");
+        assert_eq!(s.clear_those(&s.find("", Sort::Pictures)), ["red.png"], "the file of a picture goes with it");
+        assert!(s.clear_those(&[]).is_empty() && s.items.len() == 2);
     }
     #[test]
     fn old_things_go_unless_they_are_pinned() {

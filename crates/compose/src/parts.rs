@@ -3,6 +3,7 @@
 use crate::gfx::{Gfx, Layer};
 use crate::glass::{fade, go, put, single, span, ui_color};
 use crate::painter::TextStyle;
+use crate::springs::swing;
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
@@ -44,7 +45,7 @@ pub fn push(v: &impl Interface, y: f32, speed: f32, s: Spring) -> Result<()> {
     a.SetPeriod(span(s.period()))?;
     a.SetInitialVelocity(speed)?;
     a.SetFinalValue(&single(y)?)?;
-    v.StartAnimation(h!("Offset.Y"), &a)
+    swing(&v, h!("Offset.Y"), &a, s, y, Duration::ZERO)
 }
 
 /// A rounded outline or highlight that glides from place to place.
@@ -112,6 +113,11 @@ impl Frame {
             }
         }
         Ok(())
+    }
+    /// Put it where it was sent, for the reason `Glass::settle` gives.
+    pub fn settle(&self) -> Result<()> {
+        let (Some(r), i) = (self.at(), self.line / 2.0) else { return Ok(()) };
+        Self::parts(r.inset(i, i)).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))
     }
     fn shape_to(&self, a: Rect, on: Spring) -> Result<()> {
         Self::parts(a).into_iter().try_for_each(|(n, v)| go(&self.geo, n, None, v, Some(on), Duration::ZERO))

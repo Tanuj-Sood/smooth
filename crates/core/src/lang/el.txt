@@ -148,6 +148,7 @@ Stopwatch = Χρονόμετρο
 Timer: 1h 30… = Χρόνος: 1ώ 30…
 Delete = Διαγραφή
 Clear everything = Εκκαθάριση όλων
+Delete what is shown = Διαγραφή όσων εμφανίζονται
 Later = Αργότερα
 Not now = Όχι τώρα
 Earlier = Νωρίτερα

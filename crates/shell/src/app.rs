@@ -30,7 +30,7 @@ use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
 use smooth_platform::{audio, badges, keyboard, keys, media, net, notify, power, stats, taskbar, tray, util, vault, wins};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -38,7 +38,29 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Milliseconds until the next whole minute, plus a short margin so `local_now()` has crossed it.
+fn ms_until_next_minute(now_secs: i64, subsec_millis: u32) -> u64 {
+    let secs_left = (60 - now_secs.rem_euclid(60)) as u64;
+    secs_left * 1000 - (subsec_millis as u64).min(999) + 20
+}
+
+fn next_due_reminder(st: &State, last: i64, now: i64, reminded: &HashSet<(i64, String)>, include_own: bool) -> Option<(i64, String, String, Option<String>)> {
+    let before = st.cfg.home.remind_minutes * 60;
+    if before == 0 {
+        return None;
+    }
+    let events = st.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str(), e.place.as_str(), e.link.as_deref()));
+    let own = include_own.then(|| st.own.iter().filter(|e| !e.is_all_day()).map(|e| (e.start, e.title.as_str(), "", None))).into_iter().flatten();
+    let (start, title, place, link) = events
+        .chain(own)
+        .filter(|(start, title, _, _)| (smooth_core::date::soon(*start, before, last, now) || smooth_core::date::soon(*start, 0, last, now)) && !reminded.iter().any(|(s, t)| s == start && t == title))
+        .min_by_key(|(start, title, _, link)| (*start, link.is_none(), *title))?;
+    let body = [&st.clock(smooth_core::date::minutes(start)), place].join("  ").trim_end().to_owned();
+    Some((start, title.to_owned(), body, link.map(str::to_owned)))
+}
 
 /// Milliseconds until the computer is measured again; `None` when nobody would see it. `looks`: how often it was since somebody could see it.
 fn measure_every(on_bar: bool, opened: bool, game: bool, looks: u32) -> Option<u64> {
@@ -54,6 +76,18 @@ fn measure_every(on_bar: bool, opened: bool, game: bool, looks: u32) -> Option<u
     }
 }
 
+/// A game in exclusive full screen minimizes itself when a panel takes its keyboard, and Windows then hands that to the next
+/// window. Nobody chose that window, so the panel may have the keyboard back. `opened`: how long ago the panel took it.
+fn lost_to_nobody(opened: Option<Duration>, game_minimized: bool, clicked: bool) -> bool {
+    opened.is_some_and(|t| t < Duration::from_millis(1500)) && game_minimized && !clicked
+}
+
+/// Whether a mouse button was pressed since this was last asked.
+fn clicked() -> bool {
+    // All of them are asked, so that none is remembered for the next time.
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(util::pressed).contains(&true)
+}
+
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
@@ -67,6 +101,10 @@ pub enum Tick {
     /// The pause was more than the gap between two songs.
     Song,
     Windows,
+    /// Does a window that has just come belong on the bar by now?
+    Newcomer,
+    /// Try again to load pictures that failed.
+    Icons,
     /// Is anything covering a screen?
     Look,
     Cover,
@@ -74,6 +112,8 @@ pub enum Tick {
     Rooms,
     /// The pointer has rested on the preview of a window.
     Peek,
+    /// Whether a panel got the keyboard back from the window after a game.
+    Regain,
     Tip,
     /// The pointer has rested on the music in the pill.
     Keys,
@@ -87,6 +127,8 @@ pub enum Tick {
     Unhover,
     /// Nothing has come of what was started.
     Passing,
+    /// Check the last window switch after the other thread has handled it.
+    Activation,
     /// Put what was chosen where the user was writing.
     Paste,
     /// The picture of a screenshot reaches the pill.
@@ -285,6 +327,7 @@ pub struct App {
     pub unsaved: Unsaved,
     writer: store::Writer,
     lister: wins::Lister,
+    icon_retries: smooth_core::icons::Retries,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
@@ -335,6 +378,8 @@ pub struct App {
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
     pub before: isize,
+    /// When a panel took the keyboard from a game, until it is lost again.
+    took_from_game: Option<Instant>,
     active: bool,
     tray_menu: Option<TrayMenu>,
     passing: Option<Passing>,
@@ -386,6 +431,7 @@ pub struct App {
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub switch_all: Vec<isize>,
+    activation: Option<wins::Activation>,
     /// The windows by when they were used, the last one first. Also those that are in no list right now, because they
     /// are on another virtual desktop.
     pub recent: Vec<isize>,
@@ -397,6 +443,7 @@ pub struct App {
     pub theirs: crate::start::Theirs,
     /// What Windows shows the volume in, and whether the pill does it instead.
     bubble: (isize, smooth_core::bubble::Bubble),
+    keyboard_notice: smooth_core::keyboard::Notice,
     /// Where the sound went when it was last heard of.
     output: String,
     banner: smooth_core::banner::Banner,
@@ -418,6 +465,12 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Last local timestamp checked by `Tick::Minute`.
+    reminded_at: i64,
+    /// Last local timestamp checked for external calendar events.
+    calendars_reminded_at: i64,
+    /// Events already reminded as `(start, title)`, preventing duplicates on DST fallback or sync.
+    reminded: HashSet<(i64, String)>,
     quit: bool,
 }
 
@@ -429,12 +482,22 @@ fn written(path: &Path) -> Option<SystemTime> {
     path.metadata().ok()?.modified().ok()
 }
 
+/// The battery, with the energy saver as Windows last told us (`State::saver`). Newer versions of Windows can have it on
+/// while the flag that comes with the battery says it is off.
+fn with_saver(b: Option<power::Battery>, told: u8) -> Option<power::Battery> {
+    b.map(|b| power::Battery { saver: b.saver || told != 0, ..b })
+}
 fn power_source_changed(before: Option<power::Battery>, after: Option<power::Battery>) -> bool {
     before.map(|b| (b.plugged, b.saver)) != after.map(|b| (b.plugged, b.saver))
 }
+/// Both the pill and the player omit the progress line when the length is unknown.
+fn progress_moves(playing: bool, position: f64, duration: f64) -> bool {
+    playing && duration > 0.0 && position < duration
+}
+
 /// What a song is remembered by.
 fn song_key(t: &media::Track) -> String {
-    format!("{}\n{}", t.title, t.artist)
+    format!("{}\n{}", t.title, lyrics::lookup_artist(&t.app, &t.artist))
 }
 
 /// The names of the apps that share a program with others, for `tasks::match_window`.
@@ -451,7 +514,7 @@ impl App {
         win::register()?;
         let host = win::host()?;
         let (link, rx) = Link::new(host);
-        let gfx = Gfx::new()?;
+        let gfx = patiently(Gfx::new)?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
         st.user = util::user_name();
@@ -485,6 +548,7 @@ impl App {
             let link = link.clone();
             store::Writer::new(move |p| link.send(Msg::NotSaved(p.to_path_buf())))
         };
+        let start_now = st.now;
         let mut a = App {
             gfx,
             st,
@@ -505,6 +569,7 @@ impl App {
             unsaved: Unsaved::default(),
             writer,
             lister: wins::Lister::default(),
+            icon_retries: Default::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
             sources: vec![],
@@ -533,6 +598,7 @@ impl App {
             focus_name: String::new(),
             soft: false,
             before: 0,
+            took_from_game: None,
             passing: None,
             active: false,
             tray_menu: None,
@@ -565,12 +631,14 @@ impl App {
             tray_hover: Default::default(),
             starting: vec![],
             switch_all: vec![],
+            activation: None,
             recent: vec![],
             pasting: None,
             flight: None,
             shots: Default::default(),
             theirs: Default::default(),
             bubble: Default::default(),
+            keyboard_notice: Default::default(),
             output: String::new(),
             banner: Default::default(),
             sketch: None,
@@ -583,6 +651,9 @@ impl App {
             devices: Devices { watched: false, fresh: false, next: Instant::now() },
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            reminded_at: start_now,
+            calendars_reminded_at: start_now,
+            reminded: HashSet::new(),
             quit: false,
         };
         a.tidy();
@@ -593,7 +664,10 @@ impl App {
         crate::clips::sweep(&a.st.stash);
         a.look();
         a.windows();
-        a.build()?;
+        patiently(|| {
+            a.gfx.recover();
+            a.build()
+        })?;
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
         a.take_over();
@@ -697,6 +771,7 @@ impl App {
             }
         }
         self.leave();
+        smooth_compose::let_go();
     }
 
     /// Repaint what changed and find out when something happens next.
@@ -725,7 +800,7 @@ impl App {
         }
         // Scrolling paints on its own, without a refresh.
         self.fetch();
-        self.timers.iter().map(|t| t.1).chain(next).min()
+        self.timers.iter().map(|t| t.1).chain(next).chain(smooth_compose::rest(now)).min()
     }
 
     /// The pill of an upright bar says in full what has just begun, before it goes on in short.
@@ -796,9 +871,20 @@ impl App {
         for k in wanted {
             // Remember that it is on its way, or it would be asked for with every repaint.
             if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
-                let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
+                let window = self.icon_window(&k);
                 self.to.loader.load(k, window);
             }
+        }
+    }
+
+    fn icon_window(&self, key: &str) -> Option<isize> {
+        icon_window_for(&self.st.tasks, key, |id| self.st.profile(id).filter(|p| p.icon.is_empty()).map(|p| p.app.as_str()))
+    }
+
+    fn schedule_icon_retry(&mut self) {
+        self.cancel(Tick::Icons);
+        if let Some(when) = self.icon_retries.next_due() {
+            self.at(Tick::Icons, when);
         }
     }
 
@@ -814,7 +900,8 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        if let Some(ms) = measure_every(self.shows(Island::meter), widget.is_some_and(Island::meter), self.game, self.looks) {
+        // Nobody reads a panel while the screen is off, though it may still be open.
+        if let Some(ms) = measure_every(self.shows(Island::meter), self.visible && widget.is_some_and(Island::meter), self.game, self.looks) {
             if !self.waiting(Tick::Stats) {
                 self.after(Tick::Stats, ms);
             }
@@ -871,7 +958,7 @@ impl App {
                     ms + 2
                 },
             );
-        } else if (card || self.progress()) && playing {
+        } else if (card || self.progress()) && self.st.track.as_ref().is_some_and(|t| progress_moves(t.playing, t.now(), t.duration)) {
             self.after(Tick::Second, 1000);
         }
         let light = self.tells_brightness();
@@ -919,9 +1006,10 @@ impl App {
         match t {
             Tick::StartGroup => self.arm_start_group(),
             Tick::Minute => {
-                let was = std::mem::replace(&mut self.st.now, util::local_now());
-                let was_day = was.div_euclid(86_400);
-                self.remind(was);
+                self.st.now = util::local_now();
+                let was_day = self.reminded_at.div_euclid(86_400);
+                let last = std::mem::replace(&mut self.reminded_at, self.st.now);
+                self.remind_between(last, self.st.now, true);
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 if self.st.now.div_euclid(86_400) != was_day {
                     self.dirty |= topic::GITHUB;
@@ -933,7 +1021,8 @@ impl App {
                 self.look_at_keyboard();
                 self.screen_time();
                 self.expire_clips();
-                self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
+                let into = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis());
+                self.after(Tick::Minute, ms_until_next_minute(self.st.now, into));
             }
             Tick::Clock => {
                 self.st.now = util::local_now();
@@ -946,7 +1035,8 @@ impl App {
                 if self.st.timer.as_ref().is_some_and(|t| t.over()) {
                     self.timer_done();
                 }
-                let song = self.progress() || self.music_card();
+                // Include the final tick that draws the completed line, even when no further tick is due.
+                let song = self.st.track.as_ref().is_some_and(|t| t.playing && t.duration > 0.0) && (self.progress() || self.music_card());
                 self.dirty |= topic::TIMER | if song { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
@@ -980,13 +1070,11 @@ impl App {
             }
             Tick::Pill => {
                 let now = Instant::now();
-                // A card stays while it is pointed at.
-                if let (Some(t), Some((_, Slot::Note, _))) = (&mut self.st.toast, self.hover) {
-                    t.until = t.until.max(now + Duration::from_secs(1));
-                }
-                if self.st.toast.as_ref().is_some_and(|t| t.until <= now) {
-                    self.st.toast = None;
-                }
+                let hovered = self.hover.and_then(|(w, slot, _)| {
+                    let s = self.screens.iter().find(|s| s.input == w)?;
+                    s.surface(slot).is_some_and(|f| matches!(f.what, What::Island(Island::Pill) | What::Note)).then_some((s.m.id, slot))
+                });
+                expire_toast(&mut self.st, hovered, now);
                 if self.st.code.as_ref().is_some_and(|c| c.until <= now) {
                     self.st.code = None;
                     if self.soft && self.panel() == Some(&What::Code) {
@@ -1005,15 +1093,31 @@ impl App {
             }
             Tick::Level => self.level(),
             Tick::Rested => crate::uia::publish(self),
-            Tick::Windows => {
+            Tick::Windows | Tick::Newcomer => {
                 self.windows();
                 self.look_around();
+            }
+            Tick::Activation => {
+                if let Some(request) = self.activation.take() {
+                    self.check_activation(request.check());
+                }
+            }
+            Tick::Icons => {
+                if !self.visible {
+                    return;
+                }
+                let due = due_icon_reloads(&self.st.icons.borrow(), &mut self.icon_retries, Instant::now());
+                for k in due {
+                    let window = self.icon_window(&k);
+                    self.to.loader.load(k, window);
+                }
+                self.schedule_icon_retry();
             }
             Tick::Passing => {
                 if let Some(p) = self.passing.take() {
                     let ours = self.screens.iter().any(|s| s.input == p.holder);
                     if ours && wins::foreground() == p.holder && self.shown.panel.is_none() && wins::exists(p.before) {
-                        wins::activate(p.before);
+                        self.activate(p.before);
                     }
                 }
             }
@@ -1034,6 +1138,13 @@ impl App {
                     self.look_at_keyboard();
                 }
                 self.after(Tick::Look, self.pause());
+            }
+            Tick::Regain => {
+                // It did not come back, so the panel would stay open without it.
+                let front = wins::foreground();
+                if self.shown.panel.is_some() && !self.soft && !self.panel().is_some_and(in_the_middle) && !self.screens.iter().any(|s| s.input == front) {
+                    self.close(false);
+                }
             }
             Tick::Cover => {
                 if !self.game && !self.game_present && !self.launch_aside {
@@ -1065,7 +1176,7 @@ impl App {
                 }
             }
             Tick::Unhover => {
-                if self.soft {
+                if self.soft && self.shown.menu.is_none() && matches!(self.grab, crate::input::Grab::None) {
                     self.close(false);
                 }
             }
@@ -1091,7 +1202,7 @@ impl App {
                 }
             }
             Tick::Files => {
-                let q = self.st.draft(Field::Search).trim().to_string();
+                let q = self.st.query(Field::Search).trim().to_string();
                 if self.st.cfg.search.files && q.chars().count() >= 2 {
                     jobs::files(&self.link, q, self.st.cfg.search.everything);
                 }
@@ -1256,6 +1367,13 @@ impl App {
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
                 // What is in the middle of the screen is a window of its own, and stays next to the others.
                 if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(in_the_middle) {
+                    // Only once: a game that wants the keyboard back must get it.
+                    let opened = self.took_from_game.take().map(|t| t.elapsed());
+                    if lost_to_nobody(opened, wins::minimized(self.before), clicked()) {
+                        win::focus(h);
+                        self.after(Tick::Regain, 500);
+                        return;
+                    }
                     self.close(false);
                 } else if !on {
                     if here(&self.shown.menu) {
@@ -1297,7 +1415,18 @@ impl App {
                 self.look_at_keyboard();
                 self.after(Tick::Display, 400);
             }
+            // Each of our windows hears about it, but that is quickly done.
+            Ev::Environment => util::thread("environment", util::renew_environment),
             Ev::Display => self.after(Tick::Display, 400),
+            Ev::TimeChange => {
+                self.after(Tick::Minute, 0);
+                if self.waiting(Tick::Clock) {
+                    self.after(Tick::Clock, 0);
+                }
+                if !self.st.cfg.feeds.calendars.is_empty() {
+                    self.later(Tick::Calendars, 1000);
+                }
+            }
             Ev::Plugged => self.after(Tick::Drives, 500),
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
@@ -1318,6 +1447,7 @@ impl App {
                 if on {
                     self.after(Tick::Display, 1500);
                     self.after(Tick::Look, 0);
+                    self.schedule_icon_retry();
                     if self.st.cfg.alerts.any_agents() {
                         self.after(Tick::Agents, 0);
                     }
@@ -1335,6 +1465,9 @@ impl App {
                     self.look();
                     self.restyle();
                     self.wallpaper();
+                }
+                if self.power() {
+                    self.refresh_power();
                 }
             }
             Ev::Plan => {
@@ -1357,6 +1490,7 @@ impl App {
                 let now = taskbar::main_bar();
                 if now != 0 && std::mem::replace(&mut self.explorer, now) != now {
                     smooth_platform::indicator::wake();
+                    win::rehook();
                     // A new taskbar knows nothing about the old one, nor about our strips.
                     if !self.run.trial {
                         taskbar::cover_again();
@@ -1365,6 +1499,7 @@ impl App {
                         s.forget_strip();
                     }
                     self.reserve();
+                    self.after(Tick::Windows, 40);
                 }
                 self.after(Tick::Cover, 1500);
             }
@@ -1387,7 +1522,6 @@ impl App {
     }
 
     fn shell(&mut self, code: u32, h: isize) {
-        const ACTIVATED: [u32; 2] = [4, 0x8004];
         /// The title or the icon of a window is another one.
         const REDRAW: u32 = 6;
         const FLASH: u32 = 0x8006;
@@ -1399,20 +1533,39 @@ impl App {
             return;
         }
         if code == FLASH {
-            if h != self.st.active && self.st.attention.insert(h) {
-                self.dirty |= topic::APPS;
-                if let Some(id) = self.st.owner.get(&h).cloned() {
-                    self.poke(&self.st.icon_of(&id, h), Poke::Hop(LEAP));
-                    self.flashes(&id);
+            let root = wins::root_owner(h);
+            let front = wins::foreground();
+            let front_root = if front != 0 { wins::root_owner(front) } else { 0 };
+            let front_is_ours = self.screens.iter().any(|s| s.input == front || s.input == front_root);
+            let flashing_app = self.st.owner.get(&h).cloned();
+            let front_pid = if front != 0 && !front_is_ours && !self.st.owner.contains_key(&front_root) && !self.st.owner.contains_key(&front) { wins::app_pid(front) } else { 0 };
+            let active_app = active_app_id(&self.st, front, front_root, front_is_ours, front_pid);
+            match flash_action(h, root, self.st.active, front, front_root, flashing_app.as_deref(), active_app.as_deref()) {
+                FlashAction::Ignore => {}
+                action => {
+                    if self.st.attention.insert(h) {
+                        // Only a window on the bar has an icon to mark. Others may flash all day, as a hidden one of WSL does every second.
+                        if let Some(id) = flashing_app {
+                            self.dirty |= topic::APPS;
+                            if action == FlashAction::Notify {
+                                self.poke(&self.st.icon_of(&id, h), Poke::Hop(LEAP));
+                                self.flashes(&id);
+                            }
+                        }
+                    }
                 }
             }
             return;
         }
+        if may_come_later(code, self.st.owner.contains_key(&h)) {
+            self.later(Tick::Newcomer, 1000);
+        }
         if ACTIVATED.contains(&code) {
             self.activated();
-            // Nothing of ours goes above what has just taken the whole screen: a game may lose it again over that.
+            // Nothing of ours goes above what has just taken the whole screen: a game may lose it again over that. Nor above the
+            // picture a screenshot tool has put there, or what is open would be seen twice.
             let full = wins::fullscreen(wins::foreground());
-            for s in self.screens.iter().filter(|s| full != Some(s.m.id)) {
+            for s in self.screens.iter().filter(|s| full != Some(s.m.id) && !wins::hidden(s.input, s.m.id)) {
                 // A tray app's own popup must be free to appear over Quick settings.
                 if self.tray_menu.as_ref().is_none_or(|menu| menu.input != s.input) {
                     s.raise();
@@ -1467,6 +1620,7 @@ impl App {
         if !on {
             if self.to.keyboard.take().is_some() {
                 self.st.keyboard = Default::default();
+                self.keyboard_notice = Default::default();
                 self.dirty |= topic::KEYBOARD;
             }
             return;
@@ -1481,19 +1635,27 @@ impl App {
         let to = self.to.keyboard.get_or_insert_with(|| keyboard::start(self.link.post(Msg::Keyboard)));
         let _ = to.send(a);
     }
+    /// The user pressed a layout shortcut.
+    pub fn language_key(&mut self) {
+        self.keyboard_notice.ask();
+        self.look_at_keyboard();
+    }
     /// Let a window type with another layout.
     pub fn type_with(&mut self, window: isize, id: isize) {
+        self.keyboard_notice.ask();
         self.ask_keyboard(keyboard::Ask::Choose(window, id));
     }
     /// The next one for the window in front, or the one before.
     pub fn next_layout(&mut self, by: i32) {
+        self.keyboard_notice.ask();
         self.ask_keyboard(keyboard::Ask::Next(wins::foreground(), by));
     }
     fn typed_with(&mut self, now: keyboard::Now) {
         let was = std::mem::replace(&mut self.st.keyboard, now);
         let now = &self.st.keyboard;
-        // Another window may well have another language. That is no news, only a change is.
-        if self.st.cfg.status.keyboard_pill && was.id != 0 && was.id != now.id && was.window == now.window {
+        let show = self.keyboard_notice.show(was.window, was.id, now.window, now.id, Instant::now());
+        // Another window may well have another language, or Windows may apply it moments after switching. That is no news, only a change is.
+        if self.st.cfg.status.keyboard_pill && show {
             let name = now.layout().map_or(String::new(), |l| l.name.clone());
             self.st.hush();
             self.st.keyboard_until = Some(Instant::now() + Duration::from_millis(1500));
@@ -1521,7 +1683,7 @@ impl App {
         // Somebody else has the keyboard by now, most likely the right one.
         let still = wins::foreground() == p.holder && h != p.holder;
         if still {
-            wins::activate(h);
+            self.activate(h);
         }
         still
     }
@@ -1578,15 +1740,20 @@ impl App {
             return;
         }
         // A window can belong to another one and still have a place of its own in the list.
-        let own = self.st.wins.iter().any(|w| w.hwnd == front);
-        smooth_core::tasks::used(&mut self.recent, if own { front } else { h });
+        let h = if self.st.wins.iter().any(|w| w.hwnd == front) { front } else { h };
+        smooth_core::tasks::used(&mut self.recent, h);
+        let mut cleared = self.st.attention.remove(&h);
+        if front != h {
+            cleared |= self.st.attention.remove(&front);
+        }
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
-            self.st.attention.remove(&h);
             if let Some(id) = self.st.owner.get(&h) {
                 self.st.blinking.remove(id);
             }
+            self.dirty |= topic::APPS;
+        } else if cleared {
             self.dirty |= topic::APPS;
         }
         // The time goes to the browser, not to a profile that may be gone tomorrow.
@@ -1739,8 +1906,12 @@ impl App {
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
                 self.replace_start();
+                self.keyboard_notice.foreground(wins::foreground(), Instant::now());
                 self.look_at_keyboard();
-                if self.game {
+                let front = wins::root_owner(wins::foreground());
+                let known = self.st.owner.contains_key(&front);
+                let ours = front == 0 || self.screens.iter().any(|s| s.input == front);
+                if smooth_core::tasks::refresh_on_foreground(self.game, known, ours, !known && !ours && wins::stays(front)) {
                     self.after(Tick::Windows, 40);
                 }
             }
@@ -1756,6 +1927,11 @@ impl App {
                 self.bubble.0 = h;
                 if self.bubble.1.window(Instant::now()) {
                     self.instead_of_bubble();
+                }
+            }
+            Msg::Windows(wins::Change::Capture(h)) => {
+                for s in &mut self.screens {
+                    s.go_below(h);
                 }
             }
             Msg::Windows(wins::Change::Taskbar) => {
@@ -1785,6 +1961,10 @@ impl App {
                 } else {
                     views::bar::meters(st).iter().zip(&was).filter(|(now, was)| now != was).fold(views::bar::curves(st), |all, (m, _)| all | m.0)
                 };
+                // The next look is planned when something is painted, and numbers that say the same as before are not.
+                if self.dirty == 0 {
+                    self.demand();
+                }
             }
             Msg::Copied(c) => self.copied(c),
             Msg::Brought(all, text) => self.brought(all, text),
@@ -1812,12 +1992,11 @@ impl App {
             Msg::NotOpened(name) => self.say(tr("That did not work"), &name),
             Msg::Dropped(all, after) => self.pin_dropped(&all, after.as_deref()),
             Msg::Icon(k, p) => {
-                // Whatever is still in use will be asked for again.
-                if st.icons.borrow().len() > 500 {
-                    st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+                let picture = p.map(|p| Bitmap::new(p.w, p.h, p.bgra));
+                if apply_icon(&mut st.icons.borrow_mut(), &mut self.icon_retries, k, picture, Instant::now()) {
+                    self.dirty |= topic::ICONS;
                 }
-                st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
-                self.dirty |= topic::ICONS;
+                self.schedule_icon_retry();
             }
             Msg::StartPins(v) => {
                 let v = v.unwrap_or_default();
@@ -1847,11 +2026,13 @@ impl App {
                 let other: Vec<String> = gone.chain(new).map(|a| a.id.clone()).collect();
                 if !other.is_empty() {
                     st.icons.borrow_mut().retain(|k, _| !other.contains(k));
+                    self.icon_retries.retain(|k| !other.iter().any(|o| o == k));
                     self.dirty |= topic::ICONS;
                 }
                 st.apps = v;
                 self.mend_pins();
                 self.windows();
+                self.schedule_icon_retry();
                 self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH;
             }
@@ -1864,6 +2045,7 @@ impl App {
             Msg::Uninstalled(id, name, Ok(())) => {
                 st.apps.retain(|a| a.id != id);
                 st.icons.borrow_mut().remove(&id);
+                self.icon_retries.forget(&id);
                 let bar = st.pins().contains(&id).then(|| st.pins().to_vec());
                 if st.cfg.bar.start_pins.as_ref().is_some_and(|v| v.contains(&id)) || bar.is_some() {
                     self.set(|c| {
@@ -1877,6 +2059,7 @@ impl App {
                     });
                 }
                 self.windows();
+                self.schedule_icon_retry();
                 self.refresh_search();
                 self.dirty |= topic::APPS | topic::SEARCH | topic::ICONS;
                 // Its shortcut may go a moment later, so rescan once it has settled.
@@ -1904,7 +2087,7 @@ impl App {
                 }
             }
             Msg::Files(q, v) => {
-                if st.draft(Field::Search).trim() == q {
+                if st.query(Field::Search).trim() == q {
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
                     st.results.extend(v.iter().map(crate::search::file_hit));
                     crate::search::sort(&mut st.results);
@@ -1940,6 +2123,10 @@ impl App {
             Msg::Events(_, v) => {
                 st.events = v;
                 self.dirty |= topic::AGENDA;
+                let now = util::local_now();
+                self.st.now = now;
+                let last = std::mem::replace(&mut self.calendars_reminded_at, now);
+                self.remind_between(last, now, false);
             }
             Msg::Github(_, v) => {
                 if st.github != v {
@@ -2068,6 +2255,8 @@ impl App {
         let dark = self.st.pal.dark;
         if (crate::icons::LIGHT.swap(!dark, Relaxed) == dark) | (crate::icons::ROUND.swap(round, Relaxed) != round) {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+            self.icon_retries.clear();
+            self.cancel(Tick::Icons);
         }
         self.tray_pictures();
     }
@@ -2130,6 +2319,8 @@ impl App {
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
         if crate::icons::SIZE.swap(px, Relaxed) != px {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+            self.icon_retries.clear();
+            self.cancel(Tick::Icons);
         }
         self.restyle();
         // Both take a while to answer, and the panel that shows them should open complete.
@@ -2160,6 +2351,7 @@ impl App {
                 }
             }
             for s in &mut self.screens {
+                s.put_back();
                 s.check_strip(&self.st);
                 s.settle();
             }
@@ -2223,7 +2415,7 @@ impl App {
     fn ask_lyrics(&mut self) {
         let key = std::mem::take(&mut self.wish);
         let Some(t) = self.st.music().filter(|t| song_key(t) == key) else { return };
-        let url = lyrics::address(&t.title, &t.artist, t.duration);
+        let url = lyrics::address(&t.title, lyrics::lookup_artist(&t.app, &t.artist), t.duration);
         if self.songs.len() > 200 {
             self.songs.clear();
         }
@@ -2376,7 +2568,7 @@ impl App {
         if self.panel() != Some(&What::Start) {
             return;
         }
-        let q = self.st.draft(Field::Search).to_string();
+        let q = self.st.query(Field::Search).to_string();
         if q.trim().is_empty() {
             return;
         }
@@ -2456,7 +2648,17 @@ impl App {
                 jobs::describe(&self.link, id.clone());
             }
         }
-        let list: Vec<wins::Win> = all.into_iter().filter(|(w, aside)| smooth_core::tasks::shown(&owner[&w.hwnd], *aside, &st.cfg.bar.always_show)).map(|w| w.0).collect();
+        let list: Vec<wins::Win> = all
+            .into_iter()
+            .filter(|(w, aside)| smooth_core::tasks::shown(&owner[&w.hwnd], *aside, &st.cfg.bar.always_show))
+            .map(|(mut w, _)| {
+                // Match the original title first. Only the UI needs a fallback.
+                if w.title.trim().is_empty() {
+                    w.title = st.app_name(&owner[&w.hwnd]);
+                }
+                w
+            })
+            .collect();
         // From here on the others do not exist.
         owner.retain(|h, _| list.iter().any(|w| w.hwnd == *h));
         st.away = list.iter().map(|w| w.hwnd).filter(|h| !on_bar && wins::elsewhere(*h)).collect();
@@ -2477,9 +2679,17 @@ impl App {
             let lately = st.closed.iter().map(String::as_str).chain(st.screen.lately()).filter(known);
             tasks.extend(smooth_core::tasks::recent(&tasks, lately, st.cfg.bar.recent.into()));
         }
-        for t in smooth_core::tasks::opened(&st.tasks, &tasks).filter(|t| t.id.contains(":\\") && st.icons.borrow().contains_key(&t.id)) {
-            // Its picture was looked for while there was no window to ask.
-            self.to.loader.load(t.id.clone(), t.windows.first().copied());
+        let mut retried = false;
+        for t in smooth_core::tasks::opened(&st.tasks, &tasks) {
+            let key = st.profile(&t.id).map_or(t.id.as_str(), |p| if p.icon.is_empty() { &p.app } else { &p.icon }).to_string();
+            let failed = matches!(st.icons.borrow().get(&key), Some(None));
+            let direct = key.contains(":\\") && st.icons.borrow().contains_key(&key);
+            if failed || direct {
+                // Its picture was looked for while there was no window to ask, or its earlier load failed.
+                self.icon_retries.forget(&key);
+                retried = true;
+                self.to.loader.load(key, t.windows.first().copied());
+            }
         }
         if tasks != st.tasks || list != st.wins {
             self.dirty |= topic::APPS;
@@ -2495,6 +2705,9 @@ impl App {
         let new: Vec<isize> = list.iter().rev().map(|w| w.hwnd).filter(|h| !st.opened.contains(h)).collect();
         st.opened.extend(new);
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if retried {
+            self.schedule_icon_retry();
+        }
         self.recent.retain(|h| wins::exists(*h));
         for h in self.switch_all.clone() {
             if !self.st.wins.iter().any(|w| w.hwnd == h) {
@@ -2539,10 +2752,9 @@ impl App {
             }
             // What is in front on that screen decides, not only what has the keyboard.
             let top = in_sight(&self.st.wins, &behind).find(|w| w.monitor == s.m.id).map(|w| w.hwnd);
-            if self.xbox
-                || scaled.contains(&s.m.id)
-                || [Some(front).filter(|h| !behind.contains(h)), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id) && !wins::lies_over(h, s.input))
-            {
+            let full = [Some(front).filter(|h| !behind.contains(h)), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id) && !wins::lies_over(h, s.input));
+            let desktop = || wins::desktop_shown(rect(s.m.x as f32, s.m.y as f32, s.m.w as f32, s.m.h as f32));
+            if self.xbox || scaled.contains(&s.m.id) || full && !desktop() {
                 covered.push(s.m.id);
             }
         }
@@ -2731,7 +2943,7 @@ impl App {
 
     fn power(&mut self) -> bool {
         let before = self.st.battery;
-        let b = power::battery();
+        let b = with_saver(power::battery(), self.st.saver);
         if b != before {
             self.st.battery = b;
             self.dirty |= topic::POWER;
@@ -2812,6 +3024,7 @@ impl App {
         });
         let fresh = self.panel() != Some(&what);
         let was = std::mem::take(&mut self.soft);
+        self.theirs.replaced(self.shown.panel.as_ref().map(|p| &p.what), &what);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.cover();
         // Before the keyboard: a hidden window cannot have it.
@@ -2842,6 +3055,11 @@ impl App {
                         self.before = front;
                     }
                     win::focus(h);
+                    if self.game {
+                        // Clicks in the game do not count.
+                        clicked();
+                        self.took_from_game = Some(Instant::now());
+                    }
                 } else if self.before == 0 {
                     // The click that opened it brought us forward already.
                     self.before = self.st.active;
@@ -2855,6 +3073,7 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.theirs.replaced(self.shown.panel.as_ref().map(|p| &p.what), &what);
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
@@ -2939,6 +3158,8 @@ impl App {
             }
             What::Widget(i) if i.meter() => {
                 self.st.top.clear();
+                // How hard each program works needs two looks, as the processor's load does.
+                self.looks = 0;
                 self.later(Tick::Stats, 0);
             }
             What::Settings(_) => {
@@ -2988,6 +3209,7 @@ impl App {
             self.hand_back();
         }
         self.before = 0;
+        self.took_from_game = None;
         self.leave_to_game();
     }
     /// While the switcher is open a click anywhere is about it, on every screen. It has no focus to lose that would tell of
@@ -3006,6 +3228,21 @@ impl App {
             s.vanish(self.launch_aside || self.game && !called && taken(&self.covered, s.m.id));
         }
     }
+    /// Let the target process finish switching without blocking the shell. A second choice
+    /// replaces the first even if the first process is still busy.
+    pub fn activate(&mut self, h: isize) {
+        self.end_peek();
+        self.check_activation(wins::activate(h));
+    }
+
+    pub fn check_activation(&mut self, request: Option<wins::Activation>) {
+        self.activation = request;
+        self.cancel(Tick::Activation);
+        if self.activation.is_some() {
+            self.after(Tick::Activation, 40);
+        }
+    }
+
     /// Return the keyboard to whoever had it, if it is still with us.
     fn hand_back(&mut self) {
         let mine = wins::foreground();
@@ -3013,7 +3250,7 @@ impl App {
             // The window that was in front may be the one that was just closed.
             let next = Some(self.before).filter(|w| wins::exists(*w)).or_else(|| self.st.wins.iter().find(|w| !w.minimized && wins::exists(w.hwnd) && !wins::elsewhere(w.hwnd)).map(|w| w.hwnd));
             if let Some(w) = next {
-                wins::activate(w);
+                self.activate(w);
             }
         }
         self.before = 0;
@@ -3286,11 +3523,13 @@ impl App {
     }
 
     fn tray_foreground(&mut self, settled: bool) {
-        let Some(menu) = &mut self.tray_menu else { return };
         let front = wins::foreground();
+        let front_pid = wins::pid(util::hwnd(front));
+        let known = |h| self.st.wins.iter().any(|w| w.hwnd == h);
+        let Some(menu) = &mut self.tray_menu else { return };
         let foreground = if front == menu.input {
             Foreground::Panel
-        } else if wins::pid(util::hwnd(front)) == menu.pid {
+        } else if front_pid == menu.pid || (wins::same_app(menu.pid, front_pid) && wins::menu_of(menu.pid, known)) {
             Foreground::Owner
         } else {
             Foreground::Elsewhere
@@ -3541,18 +3780,17 @@ impl App {
     }
 
     /// Tell about what will begin, for whoever wants that.
-    fn remind(&mut self, last: i64) {
-        let (st, before) = (&self.st, self.st.cfg.home.remind_minutes * 60);
-        if before == 0 || self.shared() {
+    fn remind_between(&mut self, last: i64, now: i64, include_own: bool) {
+        self.reminded.retain(|(start, _)| *start > now - 86_400);
+        if self.shared() {
             return;
         }
-        let events = st.events.iter().filter(|e| !e.all_day).map(|e| (e.start, &e.title, e.place.as_str(), &e.link));
-        // Without a time they are kept at midnight.
-        let own = st.own.iter().filter(|e| smooth_core::date::minutes(e.start) != 0).map(|e| (e.start, &e.title, "", &None));
-        let due = events.chain(own).filter(|e| smooth_core::date::soon(e.0, before, last, st.now)).min_by_key(|e| e.0);
-        let Some((title, link, when)) = due.map(|(start, title, place, link)| (title.clone(), link.clone(), [&st.clock(smooth_core::date::minutes(start)), place].join("  "))) else { return };
+        let Some((start, title, body, link)) = next_due_reminder(&self.st, last, now, &self.reminded, include_own) else {
+            return;
+        };
+        self.reminded.insert((start, title.clone()));
         let _ = unsafe { windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK) };
-        self.say_long(&title, when.trim_end(), To::Event(link));
+        self.say_long(&title, &body, To::Event(link));
     }
     /// Say something that somebody who has just left the desk should still find.
     fn say_long(&mut self, title: &str, body: &str, to: To) {
@@ -3630,8 +3868,12 @@ impl App {
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
-        } else if was.pill.changes != now.pill.changes {
+        } else if other_keys(&was, &now) {
             self.take_keys();
+        }
+        if other_room(&was, &now) {
+            // A slider changes it many times in a row.
+            self.later(Tick::Settled, 300);
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
@@ -3761,9 +4003,11 @@ impl App {
         if at.is_none() {
             return;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { return self.after(Tick::Reread, 1000) };
+        // Busy for a moment: whoever writes it may be halfway through.
+        let Ok(bytes) = std::fs::read(&path) else { return self.after(Tick::Reread, 1000) };
         self.config_at = at;
-        if let Some(c) = Config::changed(&text) {
+        // In whatever way it was saved: the `>` of PowerShell writes what Notepad calls Unicode. What is no text changes nothing.
+        if let Some(c) = smooth_core::store::text(&bytes).and_then(|t| Config::changed(&t)) {
             self.set(|now| *now = c);
             self.unsaved.config = false;
         }
@@ -3850,12 +4094,32 @@ impl App {
     }
 }
 
+/// What the shell hook says when a window has come, and when one is in front.
+const CREATED: u32 = 1;
+const ACTIVATED: [u32; 2] = [4, 0x8004];
+
+/// May a window that is not on the bar still get there without anybody saying so? Some programs show it first and ask for
+/// its place on the taskbar afterwards.
+fn may_come_later(code: u32, on_bar: bool) -> bool {
+    !on_bar && (code == CREATED || ACTIVATED.contains(&code))
+}
+
 /// Whether Smooth should step aside for a game.
 /// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
 /// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
 /// instead of opening Smooth's bar and Start menu underneath it.
 fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
     enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
+}
+
+/// Whether the bar needs more or less room now, apart from what `take_over` and `start_over` see to.
+fn other_room(was: &Config, now: &Config) -> bool {
+    was.bar.distance != now.bar.distance
+}
+
+/// Whether a change is about keys that are taken, and nothing else `take_over` sees to.
+fn other_keys(was: &Config, now: &Config) -> bool {
+    (was.pill.changes, was.switcher.same_app) != (now.pill.changes, now.switcher.same_app)
 }
 
 /// Does a game have this screen? One that is not seen on any may have them all.
@@ -3875,6 +4139,17 @@ pub fn start(run: Run) -> Result<()> {
     Ok(())
 }
 
+/// Right after the computer has started the graphics may not be ready yet.
+fn patiently<T>(mut make: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..10 {
+        if let Ok(made) = make() {
+            return Ok(made);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    make()
+}
+
 /// The windows that can cover something. `behind`: those the desktop was raised over.
 fn in_sight<'a>(wins: &'a [wins::Win], behind: &'a [isize]) -> impl Iterator<Item = &'a wins::Win> {
     wins.iter().filter(|w| !w.minimized && !behind.contains(&w.hwnd) && !wins::elsewhere(w.hwnd))
@@ -3884,9 +4159,142 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
     (listening && playing).then_some(incoming)
 }
 
+/// Find a live window handle for an icon key, skipping earlier matching tasks that currently have no windows.
+fn icon_window_for<'a>(tasks: &[smooth_core::tasks::Task], key: &str, mut base_app: impl FnMut(&str) -> Option<&'a str>) -> Option<isize> {
+    tasks.iter().filter(|t| t.id == key || base_app(&t.id) == Some(key)).find_map(|t| t.windows.first().copied())
+}
+
+/// Keys whose retry is due and whose cache slot is still pending (`Some(None)`).
+/// Entries that already loaded or were evicted are dropped from the retry tracker.
+fn due_icon_reloads(icons: &HashMap<String, Option<Rc<Bitmap>>>, retries: &mut smooth_core::icons::Retries, now: Instant) -> Vec<String> {
+    let mut due = vec![];
+    for k in retries.take_due(now) {
+        if matches!(icons.get(&k), Some(None)) {
+            due.push(k);
+        } else {
+            retries.forget(&k);
+        }
+    }
+    due
+}
+
+/// Apply a completed icon load without clobbering an existing picture or poisoning an evicted slot.
+/// Returns `true` when the cache gained a picture and views need repainting.
+fn apply_icon(icons: &mut HashMap<String, Option<Rc<Bitmap>>>, retries: &mut smooth_core::icons::Retries, key: String, picture: Option<Rc<Bitmap>>, now: Instant) -> bool {
+    match picture {
+        Some(bmp) => {
+            // Whatever is still in use will be asked for again.
+            if icons.len() > 500 {
+                icons.retain(|k, _| k.starts_with("tray:"));
+                retries.clear();
+            }
+            retries.forget(&key);
+            icons.insert(key, Some(bmp));
+            true
+        }
+        None => {
+            match icons.get(&key) {
+                Some(None) => {
+                    retries.failed(&key, now);
+                }
+                Some(Some(_)) | None => {
+                    retries.forget(&key);
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Whether the pointer is on what shows the current notification: the corner card, or the pill on a screen that shows
+/// that notification and is not covered by a newer screenshot.
+fn toast_pointed(st: &State, hovered: Option<(isize, Slot)>, now: Instant) -> bool {
+    let Some(t) = &st.toast else { return false };
+    match hovered {
+        Some((monitor, Slot::Note)) => st.cfg.alerts.card != Corner::Off && st.tells(monitor),
+        Some((monitor, Slot::Bar(Island::Pill))) => st.cfg.alerts.card == Corner::Off && st.tells(monitor) && !st.shot.is_some_and(|s| s.until > now && s.until > t.until),
+        _ => false,
+    }
+}
+
+/// Keeps a notification open while what shows it is pointed at, and clears it once its time is up.
+fn expire_toast(st: &mut State, hovered: Option<(isize, Slot)>, now: Instant) {
+    if toast_pointed(st, hovered, now) {
+        if let Some(t) = &mut st.toast {
+            t.until = t.until.max(now + Duration::from_secs(1));
+        }
+    }
+    if st.toast.as_ref().is_some_and(|t| t.until <= now) {
+        st.toast = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlashAction {
+    /// The flashing window (or its root owner) is already in front.
+    Ignore,
+    /// Another window of the active app flashed: mark the window without hopping or popping a pill notice.
+    MarkOnly,
+    /// A background app flashed: mark the window, hop its icon, and show the pill notice.
+    Notify,
+}
+
+/// The app currently in front, using `front_pid` to recognise newly opened unowned dialogs before `Tick::Windows` runs.
+fn active_app_id(st: &State, front: isize, front_root: isize, front_is_ours: bool, front_pid: u32) -> Option<String> {
+    if front == 0 || front_is_ours {
+        return st.owner.get(&st.active).cloned();
+    }
+    for h in [front_root, front] {
+        if h != 0 {
+            if let Some(id) = st.owner.get(&h) {
+                return Some(id.clone());
+            }
+        }
+    }
+    if front_pid != 0 {
+        if let Some(w) = st.wins.iter().find(|w| w.pid == front_pid) {
+            return st.owner.get(&w.hwnd).cloned();
+        }
+    }
+    None
+}
+
+/// How to respond to a `HSHELL_FLASH` for `flashing` (whose root owner is `flashing_root`).
+fn flash_action(flashing: isize, flashing_root: isize, active: isize, front: isize, front_root: isize, flashing_app: Option<&str>, active_app: Option<&str>) -> FlashAction {
+    let same_window = flashing == active || (flashing_root != 0 && flashing_root == active) || (front != 0 && (flashing == front || (flashing_root != 0 && flashing_root == front_root)));
+    if same_window {
+        return FlashAction::Ignore;
+    }
+    if flashing_app.is_some_and(|id| active_app == Some(id)) {
+        return FlashAction::MarkOnly;
+    }
+    FlashAction::Notify
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As Counter-Strike 2 does in exclusive full screen, with the window of Steam behind it.
+    #[test]
+    fn a_panel_survives_a_game_that_minimizes_itself() {
+        let ms = |n| Some(Duration::from_millis(n));
+        assert!(lost_to_nobody(ms(400), true, false));
+        // A click elsewhere, a game that is still there, much later, or no game at all: the panel closes as always.
+        assert!(!lost_to_nobody(ms(400), true, true));
+        assert!(!lost_to_nobody(ms(400), false, false));
+        assert!(!lost_to_nobody(ms(5000), true, false));
+        assert!(!lost_to_nobody(None, true, false));
+    }
+
+    #[test]
+    fn progress_ticks_only_while_a_line_can_move() {
+        assert!(!progress_moves(true, 10.0, 0.0));
+        assert!(!progress_moves(false, 10.0, 60.0));
+        assert!(!progress_moves(true, 60.0, 60.0));
+        assert!(progress_moves(true, 59.9, 60.0));
+        assert!(progress_moves(true, 0.0, 60.0));
+    }
 
     #[test]
     fn a_bar_next_to_a_game_is_still_measured() {
@@ -3901,6 +4309,13 @@ mod tests {
         assert_eq!(measure_every(true, false, true, 0), Some(0));
         assert_eq!(measure_every(true, false, true, 1), Some(250));
         assert_eq!(measure_every(true, false, true, 2), Some(5000));
+    }
+
+    #[test]
+    fn only_new_windows_are_looked_at_again() {
+        let codes = [CREATED, 2, ACTIVATED[0], 6, ACTIVATED[1], 0x8006];
+        assert_eq!(codes.map(|c| may_come_later(c, false)), [true, false, true, false, true, false]);
+        assert_eq!(codes.map(|c| may_come_later(c, true)), [false; 6]);
     }
 
     #[test]
@@ -3943,6 +4358,24 @@ mod tests {
         assert!(!step_aside_game(false, true, true, false, true));
     }
     #[test]
+    fn windows_get_their_room_back_when_the_distance_is_reset() {
+        let mut was = Config::default();
+        was.bar.distance = 24.0;
+        let now = was.reset(&["bar.distance"]);
+        assert!(other_room(&was, &now) && other_room(&now, &was));
+        assert!(!other_room(&was, &was.with("bar.magnify=false").unwrap()));
+    }
+
+    #[test]
+    fn a_switch_for_a_key_counts_at_once() {
+        let was = Config::default();
+        for change in ["pill.changes=true", "switcher.same_app=true"] {
+            let now = was.with(change).unwrap();
+            assert!(other_keys(&was, &now) && other_keys(&now, &was), "{change}");
+        }
+        assert!(!other_keys(&was, &was.with("switcher.by_click=true").unwrap()), "no key has to do with it");
+    }
+    #[test]
     fn a_game_has_only_the_screens_it_covers() {
         assert!(taken(&[1], 1) && !taken(&[1], 2));
         assert!(taken(&[], 1) && taken(&[], 2));
@@ -3975,6 +4408,20 @@ mod tests {
     }
 
     #[test]
+    fn battery_shows_the_saver_that_only_a_notification_tells() {
+        let off = Some(bat(80, false, false, false, Some(240)));
+        let on = Some(bat(80, false, false, true, Some(240)));
+        assert_eq!(with_saver(off, 0), off);
+        // 1 is the older notification, 2 the newer one, see `Ev::Saver`.
+        for told in 1..=3 {
+            assert_eq!(with_saver(off, told), on);
+            assert!(power_source_changed(off, with_saver(off, told)));
+        }
+        assert_eq!(with_saver(on, 0), on);
+        assert_eq!(with_saver(None, 2), None);
+    }
+
+    #[test]
     fn power_source_changed_ignores_level_charging_or_none() {
         let base = Some(bat(80, false, false, false, Some(240)));
         assert!(!power_source_changed(base, Some(bat(79, false, false, false, Some(240)))));
@@ -3982,5 +4429,239 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn failed_icon_load_schedules_retry_and_preserves_existing_pictures() {
+        let mut icons: HashMap<String, Option<Rc<Bitmap>>> = HashMap::new();
+        let mut retries = smooth_core::icons::Retries::default();
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+
+        // Pending load fails -> stays None in cache to avoid repaint spam, schedules bounded retry, no repaint needed.
+        icons.insert("QQ".into(), None);
+        assert!(!apply_icon(&mut icons, &mut retries, "QQ".into(), None, t0));
+        assert!(matches!(icons.get("QQ"), Some(None)));
+        assert_eq!(retries.next_due(), Some(at(2)));
+
+        // Retry succeeds -> bitmap cached, retry cleared, repaint requested.
+        let bmp = Bitmap::new(1, 1, vec![1, 2, 3, 255]);
+        assert!(apply_icon(&mut icons, &mut retries, "QQ".into(), Some(bmp.clone()), at(2)));
+        assert!(icons.get("QQ").and_then(|v| v.as_ref()).is_some_and(|b| Rc::ptr_eq(b, &bmp)));
+        assert_eq!(retries.next_due(), None);
+
+        // A later failed reload (e.g. hung window on reopen) must not overwrite a valid cached bitmap.
+        assert!(!apply_icon(&mut icons, &mut retries, "QQ".into(), None, at(10)));
+        assert!(icons.get("QQ").and_then(|v| v.as_ref()).is_some_and(|b| Rc::ptr_eq(b, &bmp)));
+        assert_eq!(retries.next_due(), None);
+
+        // A stale failure arriving after cache eviction must not poison the cleared cache.
+        assert!(!apply_icon(&mut icons, &mut retries, "Evicted".into(), None, at(10)));
+        assert!(!icons.contains_key("Evicted"));
+        assert_eq!(retries.next_due(), None);
+    }
+
+    #[test]
+    fn non_task_icon_retries_are_bounded_without_resetting_attempts() {
+        let mut icons: HashMap<String, Option<Rc<Bitmap>>> = HashMap::new();
+        let mut retries = smooth_core::icons::Retries::default();
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+
+        // A Pill/Toast/Media key not in `st.tasks` must still run through bounded backoff and stop permanently.
+        icons.insert("face:toast.png".into(), None);
+        assert!(!apply_icon(&mut icons, &mut retries, "face:toast.png".into(), None, t0));
+
+        for due_sec in [2, 7, 22, 67] {
+            assert_eq!(retries.next_due(), Some(at(due_sec)));
+            assert_eq!(due_icon_reloads(&icons, &mut retries, at(due_sec)), vec!["face:toast.png"]);
+            assert!(matches!(icons.get("face:toast.png"), Some(None)), "cache marker stays so repaints do not re-trigger");
+            assert!(!apply_icon(&mut icons, &mut retries, "face:toast.png".into(), None, at(due_sec)));
+        }
+
+        // After 4 retries, no further timer is scheduled and the entry stays cached as None (no infinite loop).
+        assert_eq!(retries.next_due(), None);
+        assert!(due_icon_reloads(&icons, &mut retries, at(1000)).is_empty());
+        assert!(matches!(icons.get("face:toast.png"), Some(None)));
+    }
+
+    #[test]
+    fn icon_window_skips_empty_matching_tasks_to_find_live_window() {
+        let task = |id: &str, windows: &[isize]| smooth_core::tasks::Task { id: id.into(), windows: windows.to_vec(), pinned: windows.is_empty() };
+        let tasks = [task("Chrome", &[]), task("Chrome.Profile2", &[]), task("Chrome.Profile3", &[42]), task("Chrome.Profile4", &[99])];
+        let base = |id: &str| match id {
+            "Chrome.Profile2" | "Chrome.Profile3" => Some("Chrome"),
+            _ => None,
+        };
+        assert_eq!(icon_window_for(&tasks, "Chrome", base), Some(42));
+        assert_eq!(icon_window_for(&tasks[..2], "Chrome", base), None);
+
+        let same_id = [task("App", &[]), task("App", &[77])];
+        assert_eq!(icon_window_for(&same_id, "App", |_| None), Some(77));
+    }
+
+    #[test]
+    fn ms_until_next_minute_eliminates_subsecond_drift() {
+        assert_eq!(ms_until_next_minute(15, 800), 44_220);
+        assert_eq!(ms_until_next_minute(0, 25), 59_995);
+        assert_eq!(ms_until_next_minute(59, 995), 25);
+        assert_eq!(ms_until_next_minute(59, 0), 1020);
+    }
+
+    #[test]
+    fn reminder_survives_external_st_now_updates() {
+        let mut st = State::new(Config::default(), util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.home.remind_minutes = 10;
+        let start = smooth_core::date::Date::new(2026, 12, 24).at(15 * 60);
+        let before = 600;
+        st.events.push(smooth_core::ics::Event { start, end: start + 1800, all_day: false, title: "Sync".into(), place: "Room 2".into(), link: None });
+        // Simulate Tick::Clock / Home / Calendar / Clips advancing st.now right at the reminder second.
+        st.now = start - before;
+        let got = next_due_reminder(&st, start - before - 60, st.now, &HashSet::new(), true);
+        assert_eq!(got.map(|(_, t, _, _)| t), Some("Sync".into()));
+    }
+
+    #[test]
+    fn reminder_deduplicates_dst_fallback_and_calendar_sync() {
+        let mut st = State::new(Config::default(), util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.home.remind_minutes = 10;
+        let start = smooth_core::date::Date::new(2026, 10, 25).at(2 * 60 + 30);
+        st.events.push(smooth_core::ics::Event { start, end: start + 1800, all_day: false, title: "On-call".into(), place: String::new(), link: None });
+        st.own.push(smooth_core::store::OwnEvent { start: start + 60, title: "Local".into(), all_day: Some(false) });
+
+        // Calendar sync (`include_own = false`) catches the ICS event but ignores own events.
+        let mut reminded = HashSet::new();
+        let first = next_due_reminder(&st, start - 660, start - 540, &reminded, false).unwrap();
+        assert_eq!(first.1, "On-call");
+        reminded.insert((first.0, first.1.clone()));
+
+        // Replaying the same window (DST fallback or repeated sync) does not duplicate it.
+        assert_eq!(next_due_reminder(&st, start - 660, start - 540, &reminded, false), None);
+        // Own event is still picked up on Tick::Minute (`include_own = true`).
+        let second = next_due_reminder(&st, start - 660, start - 540, &reminded, true).unwrap();
+        assert_eq!(second.1, "Local");
+    }
+
+    #[test]
+    fn reminder_falls_back_to_start_if_lead_window_was_missed() {
+        let mut st = State::new(Config::default(), util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.home.remind_minutes = 10;
+        let start = smooth_core::date::Date::new(2026, 12, 24).at(14 * 60);
+        st.events.push(smooth_core::ics::Event { start, end: start + 1800, all_day: false, title: "Late added".into(), place: String::new(), link: None });
+
+        // Lead time (13:50) already passed before the event existed; fires at start (14:00).
+        assert_eq!(next_due_reminder(&st, start - 60, start, &HashSet::new(), true).map(|(_, t, _, _)| t), Some("Late added".into()));
+        // If it was already reminded at lead time, it does not fire again at start.
+        let reminded = HashSet::from([(start, "Late added".into())]);
+        assert_eq!(next_due_reminder(&st, start - 60, start, &reminded, true), None);
+    }
+
+    #[test]
+    fn midnight_own_event_reminds_only_when_not_all_day() {
+        let mut st = State::new(Config::default(), util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.cfg.home.remind_minutes = 10;
+        let midnight = smooth_core::date::Date::new(2026, 12, 25).at(0);
+
+        st.own = vec![smooth_core::store::OwnEvent { start: midnight, title: "Legacy".into(), all_day: None }];
+        assert_eq!(next_due_reminder(&st, midnight - 660, midnight - 600, &HashSet::new(), true), None);
+
+        st.own = vec![smooth_core::store::OwnEvent { start: midnight, title: "Holiday".into(), all_day: Some(true) }];
+        assert_eq!(next_due_reminder(&st, midnight - 660, midnight - 600, &HashSet::new(), true), None);
+
+        st.own = vec![smooth_core::store::OwnEvent { start: midnight, title: "Deploy".into(), all_day: Some(false) }];
+        assert_eq!(next_due_reminder(&st, midnight - 660, midnight - 600, &HashSet::new(), true).map(|(_, t, _, _)| t), Some("Deploy".into()));
+    }
+
+    fn test_state_with_toast(until: Instant) -> State {
+        let mut st = State::new(Config::default(), util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let note = notify::Note { id: 1, app: "Mail".into(), aumid: String::new(), title: "Hi".into(), body: "Body".into(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
+        st.toast = Some(Toast { note, until, to: To::Sender });
+        st
+    }
+
+    #[test]
+    fn pill_toast_stays_while_pill_is_pointed_at() {
+        let now = Instant::now();
+        let mut st = test_state_with_toast(now + Duration::from_secs(5));
+        // Hovering early does not shorten the remaining duration.
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
+        assert_eq!(st.toast.as_ref().map(|t| t.until), Some(now + Duration::from_secs(5)));
+
+        // At timeout, hovering the pill keeps the notification visible.
+        let at_end = now + Duration::from_secs(5);
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), at_end);
+        assert_eq!(st.toast.as_ref().map(|t| t.until), Some(at_end + Duration::from_secs(1)));
+
+        // Moving to another island or leaving lets it dismiss once time is up.
+        let after = at_end + Duration::from_secs(1);
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Apps))), after);
+        assert!(st.toast.is_none());
+    }
+
+    #[test]
+    fn toast_hover_matches_screen_mode_and_shot_priority() {
+        let now = Instant::now();
+
+        // Multi-monitor: only a screen showing the toast holds it open.
+        let mut st = test_state_with_toast(now);
+        st.told_on = Some(1);
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
+        assert!(st.toast.is_some());
+        expire_toast(&mut st, Some((2, Slot::Bar(Island::Pill))), now + Duration::from_secs(1));
+        assert!(st.toast.is_none());
+
+        // Corner card mode: hovering the pill does not hold the card, hovering the card does.
+        let mut st = test_state_with_toast(now);
+        st.cfg.alerts.card = Corner::TopRight;
+        st.told_on = Some(1);
+        expire_toast(&mut st, Some((1, Slot::Note)), now);
+        assert!(st.toast.is_some());
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now + Duration::from_secs(1));
+        assert!(st.toast.is_none());
+
+        // A newer screenshot covering the pill lets the hidden toast expire.
+        let mut st = test_state_with_toast(now);
+        st.shot = Some(Shot { id: 1, until: now + Duration::from_secs(5), away: false });
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
+        assert!(st.toast.is_none());
+
+        // An older screenshot behind the toast does not prevent holding the toast.
+        let mut st = test_state_with_toast(now);
+        st.shot = Some(Shot { id: 2, until: now, away: false });
+        expire_toast(&mut st, Some((1, Slot::Bar(Island::Pill))), now);
+        assert!(st.toast.is_some());
+    }
+
+    #[test]
+    fn flash_ignores_active_window_and_owned_modal_dialogs() {
+        // An owned modal dialog flashing while its owner is active.
+        assert_eq!(flash_action(20, 10, 10, 20, 10, Some("app"), Some("app")), FlashAction::Ignore);
+        // The owner flashing while its owned modal dialog is in front, even before `st.active` updates.
+        assert_eq!(flash_action(10, 10, 99, 20, 10, Some("app"), Some("app")), FlashAction::Ignore);
+        // An unowned warning dialog flashing while already in front, before `st.active` updates.
+        assert_eq!(flash_action(20, 20, 10, 20, 20, Some("app"), Some("app")), FlashAction::Ignore);
+        // Another window of the same active app (e.g. unowned warning dialog) does not trigger a pill notice.
+        assert_eq!(flash_action(20, 20, 10, 10, 10, Some("app"), Some("app")), FlashAction::MarkOnly);
+        // A different background app still notifies normally.
+        assert_eq!(flash_action(30, 30, 10, 10, 10, Some("other"), Some("app")), FlashAction::Notify);
+        // When the desktop is in front (`active_app == None`), a background app flash still notifies.
+        assert_eq!(flash_action(10, 10, 99, 99, 99, Some("app"), None), FlashAction::Notify);
+    }
+
+    #[test]
+    fn active_app_id_resolves_new_unowned_dialogs_without_matching_desktop() {
+        let mut st = State::new(Config::default(), util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.wins.push(wins::Win { hwnd: 10, title: "Editor".into(), aumid: String::new(), exe: String::new(), pid: 4242, minimized: false, monitor: 1 });
+        st.owner.insert(10, "editor".into());
+        st.active = 10;
+
+        // Owned dialog whose root owner is in `st.owner`.
+        assert_eq!(active_app_id(&st, 20, 10, false, 0).as_deref(), Some("editor"));
+        // Brand-new unowned dialog not yet in `st.owner`, matched via its process ID.
+        assert_eq!(active_app_id(&st, 21, 21, false, 4242).as_deref(), Some("editor"));
+        // Desktop / shell foreground (`front_pid == 0`) does not fall back to stale `st.active`.
+        assert_eq!(active_app_id(&st, 30, 30, false, 0), None);
+        // Smooth's own overlay window falls back to `st.active`.
+        assert_eq!(active_app_id(&st, 40, 40, true, 0).as_deref(), Some("editor"));
     }
 }

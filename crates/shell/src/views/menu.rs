@@ -95,7 +95,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 v.push(None);
                 // Explorer is also the desktop.
                 if !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
-                    v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
+                    v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone(), None)));
                 }
                 // Last, where Windows has it.
                 v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
@@ -104,6 +104,11 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::One(id, window) => {
             let mut v = items(st, ctx, &Menu::App(id.clone()));
+            for i in v.iter_mut().flatten() {
+                if let Act::EndTask(_, only) = &mut i.act {
+                    *only = Some(*window);
+                }
+            }
             if st.windows_on(id, ctx.monitor).len() > 1 {
                 v.push(i(g::CLOSE, tr("Close window"), Act::CloseWindow(*window)));
             }
@@ -492,6 +497,22 @@ fn rows(ui: &mut Ui, mut a: Rect, items: Vec<Option<Item>>, row: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_icon_of_one_window_ends_only_its_program() {
+        let mut st = crate::ui::tests::state();
+        for (hwnd, pid) in [(10, 100), (11, 200), (12, 200)] {
+            st.wins.push(smooth_platform::wins::Win { hwnd, title: "x".into(), aumid: "a".into(), exe: String::new(), pid, minimized: false, monitor: 1 });
+            st.owner.insert(hwnd, "a".into());
+        }
+        let ends = |m| {
+            let act = items(&st, crate::ui::tests::screen(1080.0), &m).into_iter().flatten().find(|i| i.label == "End task").map(|i| i.act);
+            let Some(Act::EndTask(id, window)) = act else { panic!("no way to end it") };
+            st.programs(&id, window)
+        };
+        assert_eq!(ends(Menu::App("a".into())), [100, 200]);
+        assert_eq!((ends(Menu::One("a".into(), 10)), ends(Menu::One("a".into(), 11))), (vec![100], vec![200]));
+        assert!(ends(Menu::One("a".into(), 13)).is_empty(), "one that is gone takes no other along");
+    }
     #[test]
     fn the_typeface_in_use_comes_first_and_only_once() {
         let mut st = crate::ui::tests::state();

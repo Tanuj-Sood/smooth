@@ -127,7 +127,8 @@ impl P {
             largest = largest.max(by.abs());
             v += sign * by;
             // `1-0.9-0.1` is a hair below zero, only because computers count in halves.
-            if v.abs() < largest * 1e-14 {
+            let noise = (largest * 1e-14).min(1e-10).max(largest * f64::EPSILON / 2.0);
+            if v.abs() < noise {
                 // What comes next is compared with nothing: `5-5+1/10^15`.
                 (v, largest) = (0.0, 0.0);
             }
@@ -265,6 +266,11 @@ mod tests {
         assert_eq!(eval(&"2^".repeat(100_000), false, false), None);
         ok("2^3^2", "512");
         ok("1-0.9-0.1", "0");
+        ok("10000000.1-10000000-0.1", "0");
+        ok("0.1+0.2-0.3", "0");
+        ok("10^15-999999999999999", "1");
+        ok("999999999999999-10^15", "-1");
+        ok("10^15+0.5-10^15", "0.5");
         ok("-sin(pi)", "0");
         ok("ln(e)", "1");
         ok("e*e", "7.3890560989");

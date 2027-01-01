@@ -95,6 +95,40 @@ fn launcher(exe: &str) -> bool {
     ];
     ALL.iter().any(|l| name(exe).eq_ignore_ascii_case(l))
 }
+fn dir(exe: &str) -> Option<&str> {
+    exe.rsplit_once(['\\', '/']).map(|(d, _)| d)
+}
+fn same_dir(a: &str, b: &str) -> bool {
+    matches!((dir(a), dir(b)), (Some(da), Some(db)) if da.eq_ignore_ascii_case(db))
+}
+/// Third-party launchers and terminals whose children in another directory are independent apps.
+fn app_launcher(exe: &str) -> bool {
+    const ALL: [&str; 17] = [
+        "listary.exe",
+        "powertoys.powerlauncher.exe",
+        "flow.launcher.exe",
+        "everything.exe",
+        "fluentsearch.exe",
+        "keypirinha.exe",
+        "keypirinha-x64.exe",
+        "ueli.exe",
+        "wox.exe",
+        "launchy.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+        "openconsole.exe",
+        "wezterm-gui.exe",
+        "alacritty.exe",
+        "tabby.exe",
+        "mintty.exe",
+    ];
+    ALL.iter().any(|l| name(exe).eq_ignore_ascii_case(l))
+}
+/// User shells that commonly launch unrelated apps. `cmd.exe` stays out so scripted helpers still fold into their app.
+fn interactive_shell(exe: &str) -> bool {
+    const ALL: [&str; 6] = ["pwsh.exe", "powershell.exe", "bash.exe", "zsh.exe", "fish.exe", "nu.exe"];
+    ALL.iter().any(|l| name(exe).eq_ignore_ascii_case(l))
+}
 /// The process this one works for, or itself.
 fn owner<'a>(s: &'a Sample, all: &HashMap<u32, &'a Sample>, windows: &HashSet<u32>) -> &'a Sample {
     let mut now = s;
@@ -105,8 +139,12 @@ fn owner<'a>(s: &'a Sample, all: &HashMap<u32, &'a Sample>, windows: &HashSet<u3
             return now;
         }
         // The number of one that is gone may belong to a newer process.
-        let older = |p: &&&Sample| now.id.started != 0 && p.id.started != 0 && p.id.started <= now.id.started && !launcher(&p.exe);
-        match all.get(&now.parent).filter(older) {
+        // Do not attribute across third-party launchers or interactive shells into another directory.
+        let allowed = |p: &&&Sample| {
+            let across_boundary = app_launcher(&p.exe) || interactive_shell(&p.exe) || interactive_shell(&now.exe);
+            now.id.started != 0 && p.id.started != 0 && p.id.started <= now.id.started && !launcher(&p.exe) && (!across_boundary || same_dir(&now.exe, &p.exe))
+        };
+        match all.get(&now.parent).filter(allowed) {
             Some(p) => now = p,
             None => return now,
         }
@@ -186,6 +224,26 @@ mod tests {
         // So is whatever has a window.
         let all = [sample(10, 1, "store.exe", 0.125, 10), sample(20, 10, "game.exe", 0.5, 20), sample(30, 20, "helper.exe", 0.25, 30)];
         assert_eq!(list(all, &[20]), [is("game.exe", 0.75, 50), is("store.exe", 0.125, 10)]);
+    }
+    #[test]
+    fn third_party_launcher_keeps_own_helpers_but_not_launched_apps() {
+        let all = [
+            sample(10, 1, r"C:\Program Files\Listary\Listary.exe", 0.0, 240),
+            sample(11, 10, r"C:\Program Files\Listary\Listary.Service.exe", 0.0, 20),
+            sample(12, 11, r"C:\Program Files\Listary\ListaryHookHost64.exe", 0.0, 10),
+            sample(20, 10, r"C:\Program Files\PowerShell\7\pwsh.exe", 0.0, 80),
+            sample(30, 20, r"C:\Users\me\.opencode\opencode.exe", 0.0, 500),
+            sample(40, 30, r"C:\Windows\System32\conhost.exe", 0.0, 15),
+        ];
+        assert_eq!(
+            list(all, &[10]),
+            [is(r"C:\Users\me\.opencode\opencode.exe", 0.0, 515), is(r"C:\Program Files\Listary\Listary.exe", 0.0, 270), is(r"C:\Program Files\PowerShell\7\pwsh.exe", 0.0, 80)]
+        );
+    }
+    #[test]
+    fn unlisted_launcher_spawning_shell_does_not_absorb_it() {
+        let all = [sample(10, 1, r"C:\Tools\Launcher.exe", 0.0, 50), sample(20, 10, r"C:\Program Files\PowerShell\7\pwsh.exe", 0.0, 40), sample(30, 20, r"C:\Apps\tool.exe", 0.0, 100)];
+        assert_eq!(list(all, &[10]), [is(r"C:\Apps\tool.exe", 0.0, 100), is(r"C:\Tools\Launcher.exe", 0.0, 50), is(r"C:\Program Files\PowerShell\7\pwsh.exe", 0.0, 40)]);
     }
     #[test]
     fn a_number_that_was_used_again_is_no_parent() {

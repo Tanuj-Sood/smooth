@@ -73,9 +73,18 @@ fn letters(text: &str) -> Vec<char> {
 /// A text the way it is compared: small letters without accents.
 pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars().filter(|c| !accent(c)) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        // Most of it needs no looking up, and a long stretch of that is copied at once.
+        let n = rest.bytes().position(|b| !b.is_ascii()).unwrap_or(rest.len());
+        let at = out.len();
+        out.push_str(&rest[..n]);
+        out[at..].make_ascii_lowercase();
+        rest = &rest[n..];
+        let Some(c) = rest.chars().next() else { break };
+        rest = &rest[c.len_utf8()..];
         match both(c) {
-            _ if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+            _ if accent(&c) => {}
             Some(two) => out.extend(two.map(fold)),
             None => out.push(fold(c)),
         }
@@ -152,8 +161,8 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
         return best;
     }
     // Initials: "vsc" finds Visual Studio Code.
-    let initials: Vec<char> = (0..low.len()).filter(|&i| low[i].is_alphanumeric() && start(i)).map(|i| low[i]).collect();
-    if n >= 2 && initials.starts_with(q) {
+    let initials = (0..low.len()).filter(|&i| low[i].is_alphanumeric() && start(i)).map(|i| low[i]);
+    if n >= 2 && initials.take(n).eq(q.iter().copied()) {
         return Some(500 + n as i32 * 4);
     }
     // Letters in order, starting at a word, without big holes.
@@ -239,7 +248,18 @@ fn wikipedia(code: &str, what: &str) -> String {
 }
 
 pub fn encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
+        }
+    }
+    out
 }
 
 /// `example.com/x`, `localhost:3000` or `192.168.1.1` typed into search is an address, `file.txt` is not.
@@ -257,6 +277,14 @@ pub fn as_url(q: &str) -> Option<String> {
         }
     }
     let host = q.split(['/', '?', '#']).next()?;
+    if let Some(rest) = host.strip_prefix('[') {
+        if rest.contains('%') {
+            return None;
+        }
+        let ip = if let Some(address) = rest.strip_suffix(']') { address.parse::<std::net::Ipv6Addr>().ok()? } else { *host.parse::<std::net::SocketAddrV6>().ok()?.ip() };
+        let near = ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local();
+        return Some(format!("{}://{q}", if near { "http" } else { "https" }));
+    }
     let (host, port) = host.split_once(':').unwrap_or((host, "443"));
     port.parse::<u16>().ok()?;
     // Things on this PC or in the house seldom have a certificate.
@@ -268,10 +296,11 @@ pub fn as_url(q: &str) -> Option<String> {
         return Some(format!("{}://{q}", if near { "http" } else { "https" }));
     }
     let tld = host.rsplit('.').next()?.to_ascii_lowercase();
-    // Besides these the countries that speak a language of the interface, but not `py` and `do`: those are files.
+    // Besides these the countries that speak a language of the interface, but not `py`, `do` and `md`: those are files.
     let known = [
-        "com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs", "ar", "at", "bo", "br", "by", "ch", "cl", "cn", "cr", "cu", "cz",
-        "ec", "es", "fr", "gt", "hk", "hn", "hu", "it", "jp", "kr", "kz", "mx", "ni", "pa", "pe", "pt", "ru", "sv", "tr", "tw", "uy", "ve", "vn",
+        "com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs", "ar", "at", "au", "bd", "be", "bg", "bo", "br", "by", "ca", "ch",
+        "cl", "cn", "cr", "cu", "cz", "dk", "ec", "ee", "es", "fi", "fr", "gh", "gr", "gt", "hk", "hn", "hr", "hu", "id", "ie", "in", "it", "jp", "ke", "kr", "kz", "lt", "lu", "lv", "mx", "ng", "ni",
+        "nl", "no", "nz", "pa", "pe", "pt", "ro", "ru", "se", "si", "sk", "sv", "th", "tr", "tw", "ua", "us", "uy", "ve", "vn", "za",
     ];
     (host.contains('.') && !host.starts_with('.') && !host.contains('@') && known.contains(&tld.as_str())).then(|| format!("https://{q}"))
 }
@@ -289,6 +318,12 @@ mod tests {
         assert!(!mentions("hide clock", &row));
         for (typed, text) in [("grösse", "Größe"), ("grosse", "Größe"), ("schliessen", "Fenster schließen"), ("größe", "Groesse, Grösse"), ("kich thuoc", "Ki\u{301}ch thu\u{31b}o\u{301}c")] {
             assert!(mentions(typed, &[text]), "{typed}");
+        }
+    }
+    #[test]
+    fn plain_letters_around_accents_are_copied_as_they_are() {
+        for (text, small) in [("", ""), ("ABC xyz 1!", "abc xyz 1!"), ("éABCÉ", "eabce"), ("Straße IN Łódź\n", "strasse in lodz\n"), ("E\u{301}A\u{301}", "ea"), ("日本GO", "日本go")] {
+            assert_eq!(plain(text), small);
         }
     }
     #[test]
@@ -406,11 +441,12 @@ mod tests {
     fn urls_and_shortcuts() {
         assert_eq!(as_url("github.com/x").as_deref(), Some("https://github.com/x"));
         assert_eq!(as_url("notes.txt"), None);
-        for q in ["localhost", "LocalHost:3000/app", "127.0.0.1:8080", "192.168.1.1", "10.0.0.2/admin"] {
+        for q in ["localhost", "LocalHost:3000/app", "127.0.0.1:8080", "192.168.1.1", "10.0.0.2/admin", "[::1]:3000/app", "[fd00::1]/admin", "[fe80::1]"] {
             assert_eq!(as_url(q), Some(format!("http://{q}")), "{q}");
         }
         assert_eq!(as_url("1.1.1.1").as_deref(), Some("https://1.1.1.1"));
-        for q in ["1.2.3", "300.1.1.1", "192.168.1.1:x", "localhost.txt"] {
+        assert_eq!(as_url("[2001:db8::1]:8443").as_deref(), Some("https://[2001:db8::1]:8443"));
+        for q in ["[::1", "[::1]:99999", "[::1]x", "[::1]:+80", "[fe80::1%3]:80", "[]", "::1", "1.2.3", "300.1.1.1", "192.168.1.1:x", "localhost.txt"] {
             assert_eq!(as_url(q), None, "{q}");
         }
         assert_eq!(as_url("hello world.com"), None);
@@ -422,13 +458,14 @@ mod tests {
             assert_eq!(as_url(q), None, "{q}");
         }
         assert_eq!(["en", "pl", "zh-tw"].map(|l| wikipedia(l, "a b")), ["en", "pl", "zh"].map(|l| format!("https://{l}.wikipedia.org/w/index.php?search=a%20b")));
-        for q in ["sat.gob.mx", "mercadolibre.com.mx/ofertas", "rae.es", "allegro.cz", "www.gov.br"] {
+        for q in ["sat.gob.mx", "mercadolibre.com.mx/ofertas", "rae.es", "allegro.cz", "www.gov.br", "amazon.nl", "svt.se", "abc.net.au", "canada.ca", "gov.ie/en", "amazon.in"] {
             assert_eq!(as_url(q), Some(format!("https://{q}")));
         }
         for q in ["main.py", "run.sh", "README.md", "a.mxl"] {
             assert_eq!(as_url(q), None, "{q}");
         }
         assert_eq!(shortcut("yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
+        assert_eq!(encode("A-z_0.~ +&/%"), "A-z_0.~%20%2B%26%2F%25");
         assert_eq!(encode("zażółć"), "za%C5%BC%C3%B3%C5%82%C4%87");
     }
     #[test]

@@ -150,6 +150,7 @@ Stopwatch = Chronometras
 Timer: 1h 30… = 1h 30…
 Delete = Ištrinti
 Clear everything = Išvalyti viską
+Delete what is shown = Ištrinti tai, kas rodoma
 Later = Vėliau
 Not now = Ne dabar
 Earlier = Anksčiau

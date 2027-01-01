@@ -149,6 +149,7 @@ Stopwatch = Stopwatch
 Timer: 1h 30… = Timer: 1u 30…
 Delete = Verwijderen
 Clear everything = Alles wissen
+Delete what is shown = Verwijderen wat wordt getoond
 Later = Later
 Not now = Niet nu
 Earlier = Eerder

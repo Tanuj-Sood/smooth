@@ -32,7 +32,8 @@ pub fn stamp(root: &Path) -> Option<(u64, SystemTime)> {
     Some((m.len(), m.modified().ok()?))
 }
 
-/// Only what has moved in the last days, and of a conversation nothing but its title.
+/// Only what has moved in the last days, and of a conversation nothing but its title. A message that was called off before
+/// its turn leaves a run that never began, which says nothing about the one before it.
 const THREADS: &CStr = c"
 SELECT t.thread_id, t.title,
   (SELECT p.title FROM projection_projects p WHERE p.project_id = t.project_id),
@@ -47,7 +48,8 @@ SELECT t.thread_id, t.title,
 FROM orchestration_v2_projection_threads t
 LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
   SELECT l.run_id FROM orchestration_v2_projection_runs l
-  WHERE l.thread_id = t.thread_id AND l.status <> 'queued' ORDER BY l.ordinal DESC LIMIT 1)
+  WHERE l.thread_id = t.thread_id AND l.status <> 'queued'
+    AND NOT (l.status = 'cancelled' AND json_extract(l.payload_json, '$.startedAt') IS NULL) ORDER BY l.ordinal DESC LIMIT 1)
 WHERE t.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' days')
   AND t.archived_at IS NULL AND t.deleted_at IS NULL";
 
@@ -142,6 +144,38 @@ fn ask(args: &[&str]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_thread_goes_on_although_later_messages_were_called_off() {
+        const BEGAN: &str = r#"{"startedAt":"T1"}"#;
+        const NEVER: &str = r#"{"startedAt":null}"#;
+        // Its runs in their order, and the one that counts.
+        type Thread = (&'static str, &'static [(&'static str, &'static str)], &'static str);
+        let threads: [Thread; 4] = [
+            ("called off", &[("completed", BEGAN), ("running", BEGAN), ("cancelled", NEVER), ("cancelled", NEVER)], "running"),
+            ("next one", &[("running", BEGAN), ("queued", NEVER)], "running"),
+            // T3 Code was closed while it worked. That is not the end of the run before.
+            ("cut short", &[("completed", BEGAN), ("cancelled", BEGAN)], "cancelled"),
+            ("nothing yet", &[("cancelled", NEVER)], ""),
+        ];
+        let all: Vec<_> = threads.iter().map(|(id, ..)| format!("('{id}', '{id}', 'p', '{{}}', '', '9999', NULL, NULL)")).collect();
+        let run = |id: &str, n: usize, (status, payload): &(&str, &str)| format!("('{id} {n}', '{id}', {n}, '{status}', '{payload}')");
+        let runs: Vec<_> = threads.iter().flat_map(|(id, of, _)| of.iter().enumerate().map(move |(n, r)| run(id, n, r))).collect();
+        let sql = format!(
+            "WITH orchestration_v2_projection_threads(thread_id, title, project_id, payload_json, active_provider_thread_id, updated_at, archived_at, deleted_at) AS (VALUES {}),
+             orchestration_v2_projection_runs(run_id, thread_id, ordinal, status, payload_json) AS (VALUES {}),
+             projection_projects(project_id, title) AS (VALUES ('p', 'smooth')),
+             orchestration_v2_projection_runtime_requests(thread_id, kind, status, created_at) AS (VALUES ('', '', '', '')),
+             orchestration_v2_projection_provider_threads(provider_thread_id, payload_json) AS (VALUES ('-', '{{}}')) {}",
+            all.join(","),
+            runs.join(","),
+            THREADS.to_str().unwrap()
+        );
+        let rows = Db::open(Path::new(":memory:")).unwrap().rows(&std::ffi::CString::new(sql).unwrap(), 2).unwrap();
+        assert_eq!(rows.len(), threads.len());
+        for (id, _, status) in threads {
+            assert_eq!(rows.iter().find(|r| r[0] == id).unwrap()[5], status, "{id}");
+        }
+    }
     #[test]
     #[ignore = "needs T3 Code in WSL, and that it runs"]
     fn limits_come_out_of_wsl() {

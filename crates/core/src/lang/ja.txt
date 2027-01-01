@@ -147,6 +147,7 @@ Stopwatch = ストップウォッチ
 Timer: 1h 30… = タイマー: 1 時間 30 分…
 Delete = 削除
 Clear everything = すべて消去
+Delete what is shown = 表示中の項目を削除
 Later = あとで
 Not now = あとで
 Earlier = 前へ

@@ -60,10 +60,25 @@ const HINTS: &[&str] = &[
     "인증코드",
     "인증 코드",
     "확인 코드",
+    "κωδικ",
+    "codul",
+    "cod de ",
+    "codi de",
+    "kood",
+    "رمز",
+    "كود",
+    "کد تأیید",
+    "کد تایید",
+    "کد ورود",
+    "รหัส",
+    "कोड",
+    "ओटीपी",
+    "কোড",
+    "ওটিপি",
 ];
 
 /// Those of them that say nothing about what the code is for. It may belong to an order, a parcel or a discount.
-const PLAIN: &[&str] = &["code", "verify", "kod", "kodu", "kodem", "código", "codigo", "codice", "код", "kód"];
+const PLAIN: &[&str] = &["code", "verify", "kod", "kodu", "kodem", "código", "codigo", "codice", "код", "kód", "κωδικ", "codul", "cod de ", "codi de", "kood", "رمز", "كود", "รหัส", "कोड", "কোড"];
 fn to_sign_in(words: &str) -> bool {
     HINTS.iter().any(|h| !PLAIN.contains(h) && words.contains(h))
 }
@@ -108,6 +123,18 @@ const NAMES: &[&str] = &[
     "コード",
     "番号",
     "번호",
+    "κωδικός",
+    "codul",
+    "koodi",
+    "kood",
+    "رمز",
+    "كود",
+    "کد تایید",
+    "รหัส",
+    "कोड",
+    "কোড",
+    "التحقق",
+    "ยืนยัน",
 ];
 
 /// Something like `2024` is most likely a year. It is a code right after words that say so: "code is 2024", "Kod: 2024".
@@ -229,6 +256,37 @@ mod tests {
             "Mã xác minh của bạn là 482913",
         ] {
             assert_eq!(find(t).as_deref(), Some("482913"), "{t}");
+        }
+    }
+    #[test]
+    fn finds_in_every_language_of_the_interface() {
+        for t in [
+            "Ο κωδικός επαλήθευσης είναι 482913",
+            "ΚΩΔΙΚΟΣ: 482913",
+            "Codul tău de verificare este 482913",
+            "Cod de verificare: 482913",
+            "El teu codi de verificació és 482913",
+            "Vahvistuskoodisi on 482913",
+            "Sinu kinnituskood on 482913",
+            "Din bekræftelseskode er 482913",
+            "Jūsu apstiprinājuma kods ir 482913",
+            "رمز التحقق الخاص بك هو 482913",
+            "كود التفعيل: 482913",
+            "کد تایید شما: 482913",
+            "رمز یکبار مصرف 482913",
+            "รหัสยืนยันของคุณคือ 482913",
+            "आपका सत्यापन कोड 482913 है",
+            "আপনার যাচাইকরণ কোড 482913",
+        ] {
+            assert_eq!(find(t).as_deref(), Some("482913"), "{t}");
+        }
+        for t in ["Κωδικός: 2024", "Vahvistuskoodi: 2024", "رمز التحقق: 2024", "รหัสยืนยัน: 2024"] {
+            assert_eq!(find(t).as_deref(), Some("2024"), "{t}");
+        }
+        // Which of them: "کدام".
+        for t in ["Η παραγγελία 482913 στάλθηκε", "Comanda 482913 a fost expediată", "Tilaus 482913 on lähetetty", "تم شحن الطلب 482913", "کدام سفارش؟ 482913", "คำสั่งซื้อ 482913 จัดส่งแล้ว"]
+        {
+            assert_eq!(find(t), None, "{t}");
         }
     }
     #[test]

@@ -147,6 +147,7 @@ Stopwatch = Stopwatch
 Timer: 1h 30… = Timer: 1j 30…
 Delete = Hapus
 Clear everything = Hapus semua
+Delete what is shown = Hapus yang ditampilkan
 Later = Berikutnya
 Not now = Bukan sekarang
 Earlier = Sebelumnya

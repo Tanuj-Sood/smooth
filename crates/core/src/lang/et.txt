@@ -148,6 +148,7 @@ Stopwatch = Stopper
 Timer: 1h 30… = Taimer: 1t 30…
 Delete = Kustuta
 Clear everything = Tühjenda kõik
+Delete what is shown = Kustuta kuvatu
 Later = Hiljem
 Not now = Mitte praegu
 Earlier = Varasemad

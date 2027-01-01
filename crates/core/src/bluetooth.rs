@@ -77,9 +77,9 @@ pub fn devices(paired: Vec<Paired>, levels: &[Level], sound: &[(u128, bool)]) ->
         ways.push(p);
     };
     for p in paired.into_iter().filter(|p| !p.name.is_empty()) {
-        // By their number first, so that a name does not take what belongs to another device of the model.
+        // By their container id first: Windows gives every sub-device of one physical product (classic + both LE earbuds) the same number.
         let same = |o: &Paired| p.container != 0 && o.container == p.container;
-        match all.iter_mut().find(|(_, ways)| ways.iter().any(same) && !ways.iter().any(|o| o.low_energy == p.low_energy)) {
+        match all.iter_mut().find(|(_, ways)| ways.iter().any(same)) {
             Some((d, ways)) => join(d, ways, p),
             None => all.push((Bluetooth { name: p.name.clone(), connected: p.connected, kind: p.kind, ..Default::default() }, vec![p])),
         }
@@ -111,19 +111,28 @@ pub fn devices(paired: Vec<Paired>, levels: &[Level], sound: &[(u128, bool)]) ->
             d.connected = ends.iter().any(|e| e.1);
         }
     }
+    // Exact container matches first, aggregating the lower reading (e.g. dual earbuds) regardless of order.
+    let mut exact = vec![false; all.len()];
+    let mut rest = vec![];
     for l in levels.iter().filter(|l| l.percent <= 100) {
         let here = |(_, ways): &(Bluetooth, Vec<Paired>)| ways.iter().any(|p| l.container != 0 && p.container == l.container);
-        // Some are only known by a name that begins like that of the device. Where it fits two as well, it is nobody's.
-        // One that belongs to a device which is away is not that of its twin.
-        let at = all.iter().position(here).or_else(|| {
-            let like = || all.iter().enumerate().filter(|(_, (d, _))| d.connected && l.name.starts_with(&d.name));
-            let longest = like().map(|(_, (d, _))| d.name.len()).max()?;
-            let mut best = like().filter(|(_, (d, _))| d.name.len() == longest);
-            let (i, (d, _)) = best.next()?;
-            (best.next().is_none() && d.battery.is_none()).then_some(i)
-        });
-        if let Some(i) = at.filter(|&i| all[i].0.connected) {
-            all[i].0.battery = Some(l.percent);
+        if let Some(i) = all.iter().position(here) {
+            if all[i].0.connected {
+                all[i].0.battery = Some(all[i].0.battery.map_or(l.percent, |b| b.min(l.percent)));
+                exact[i] = true;
+            }
+        } else {
+            rest.push(l);
+        }
+    }
+    // Some are only known by a name that begins like that of the device. Where it fits two as well, it is nobody's.
+    // Never let a name-only reading override an exact container reading.
+    for l in rest {
+        let like = || all.iter().enumerate().filter(|(_, (d, _))| d.connected && l.name.starts_with(&d.name));
+        let Some(longest) = like().map(|(_, (d, _))| d.name.len()).max() else { continue };
+        let mut best = like().filter(|(_, (d, _))| d.name.len() == longest);
+        if let Some((i, _)) = best.next().filter(|(i, _)| best.next().is_none() && !exact[*i]) {
+            all[i].0.battery = Some(all[i].0.battery.map_or(l.percent, |b| b.min(l.percent)));
         }
     }
     let mut all: Vec<Bluetooth> = all.into_iter().map(|(d, _)| d).collect();
@@ -212,6 +221,21 @@ mod tests {
         let all = vec![paired("Buds", 1, false, false), paired("Buds", 1, true, true), paired("Mouse", 2, true, true), paired("Big", 3, true, false), paired("Big", 4, false, true)];
         let v = devices(all, &[], &[(1, false), (1, false), (4, false), (4, true), (0, true)]);
         assert_eq!(v.iter().map(|d| (d.container, d.audio, d.connected)).collect::<Vec<_>>(), [(4, true, true), (2, false, true), (1, true, false)]);
+    }
+    #[test]
+    fn dual_earbud_headset_sharing_a_container_is_shown_once_with_lower_battery() {
+        // Classic + two LE Audio earbuds sharing one Windows ContainerId (e.g. Galaxy Buds2 Pro).
+        let all = vec![paired("Buds2 Pro", 9, false, true), paired("Buds2 Pro", 9, true, true), paired("Buds2 Pro", 9, true, true)];
+        for levels in [[level("Buds2 Pro", 9, 93), level("Buds2 Pro", 9, 95)], [level("Buds2 Pro", 9, 95), level("Buds2 Pro", 9, 93)]] {
+            let got = devices(all.clone(), &levels, &[(9, true)]);
+            assert_eq!(got.len(), 1);
+            assert_eq!((got[0].name.as_str(), got[0].connected, got[0].audio, got[0].battery), ("Buds2 Pro", true, true, Some(93)));
+        }
+        // An exact container reading beats a lower name-only fallback regardless of order.
+        for levels in [[level("Buds2 Pro", 0, 10), level("Buds2 Pro", 9, 93)], [level("Buds2 Pro", 9, 93), level("Buds2 Pro", 0, 10)]] {
+            let got = devices(all.clone(), &levels, &[(9, true)]);
+            assert_eq!(got[0].battery, Some(93));
+        }
     }
     #[test]
     fn three_rings_at_most_and_never_without_the_emptiest() {

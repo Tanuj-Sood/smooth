@@ -116,12 +116,14 @@ impl Weather {
     }
     /// What the sun does next, and when: whether it rises.
     pub fn sun(&self) -> Option<(bool, i64)> {
-        let mut days = self.days.iter().skip_while(|d| d.date < self.at.0);
-        let (rise, set) = days.next()?.sun?;
+        // A missing daily row must not make the following day stand for today.
+        // The displayed time has no date, so do not skip over tomorrow either.
+        let sun_on = |date| self.days.iter().find(|d| d.date == date)?.sun;
+        let (rise, set) = sun_on(self.at.0)?;
         match self.at.1 {
             now if now < rise => Some((true, rise)),
             now if now < set => Some((false, set)),
-            _ => Some((true, days.next()?.sun?.0)),
+            _ => Some((true, sun_on(self.at.0.add(1))?.0)),
         }
     }
 }
@@ -208,9 +210,14 @@ pub fn calendar_file(typed: &str) -> Option<String> {
     }
 }
 
-/// A username, @mention or pasted GitHub profile address.
+/// A username, @mention, or whose page a pasted address of GitHub is: a profile, or something in a repository.
 pub fn github_user(text: &str) -> &str {
     let path = text.split_once(['?', '#']).map_or(text, |(path, _)| path);
+    const SITE: &str = "github.com";
+    // Behind the site comes the name, and behind that whatever belongs to it. `git` writes a colon in between.
+    if let Some(behind) = path.to_ascii_lowercase().find(SITE).and_then(|i| path[i + SITE.len()..].strip_prefix(['/', ':'])) {
+        return behind.split('/').next().unwrap_or("");
+    }
     path.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("")
 }
 
@@ -244,10 +251,16 @@ pub fn contributions(html: &str) -> Vec<(Date, u8, u32)> {
 pub fn vdf(text: &str, key: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| {
-            let mut rest = l.chars();
-            // The next thing in quotes, as it was meant.
+            let mut rest = l.chars().peekable();
+            // The next thing in quotes, unless the line has become a comment.
             let mut quoted = || {
-                rest.find(|c| *c == '"')?;
+                loop {
+                    match rest.next()? {
+                        '"' => break,
+                        '/' if rest.peek() == Some(&'/') => return None,
+                        _ => {}
+                    }
+                }
                 let mut s = String::new();
                 loop {
                     match rest.next()? {
@@ -382,6 +395,32 @@ mod tests {
         assert_eq!(w.sun(), None, "a night without an end");
     }
     #[test]
+    fn a_missing_day_does_not_borrow_another_days_sun() {
+        // Open-Meteo may lack a weather code for one day. The parser omits
+        // that daily row, even though other readings may be present.
+        let mut data = serde_json::json!({
+            "current": {"time": "2026-12-24T11:15", "weather_code": 0, "temperature_2m": 2, "apparent_temperature": 1, "wind_speed_10m": 4, "relative_humidity_2m": 80},
+            "hourly": {"time": []},
+            "daily": {
+                "time": ["2026-12-24", "2026-12-25", "2026-12-26"],
+                "weather_code": [null, 0, 0],
+                "temperature_2m_min": [1, 2, 3],
+                "temperature_2m_max": [4, 5, 6],
+                "sunrise": ["2026-12-24T07:40", "2026-12-25T07:41", "2026-12-26T07:42"],
+                "sunset": ["2026-12-24T15:29", "2026-12-25T15:30", "2026-12-26T15:31"]
+            }
+        });
+        let w = weather(&data.to_string()).unwrap();
+        assert_eq!(w.days[0].date, Date::new(2026, 12, 25));
+        assert_eq!(w.sun(), None, "today's next event is unknown");
+        data["daily"]["weather_code"][0] = 0.into();
+        assert_eq!(weather(&data.to_string()).unwrap().sun(), Some((false, 15 * 60 + 29)));
+        data["current"]["time"] = "2026-12-24T23:00".into();
+        assert_eq!(weather(&data.to_string()).unwrap().sun(), Some((true, 7 * 60 + 41)));
+        data["daily"]["weather_code"][1] = serde_json::Value::Null;
+        assert_eq!(weather(&data.to_string()).unwrap().sun(), None, "tomorrow is missing; the day after is not tomorrow");
+    }
+    #[test]
     fn air_by_two_indexes() {
         assert_eq!(air(r#"{"current":{"european_aqi":44,"us_aqi":63}}"#), Some([44.0, 63.0]));
         assert_eq!(air(r#"{"current":{"european_aqi":null,"us_aqi":63}}"#), None);
@@ -407,6 +446,18 @@ mod tests {
         for input in ["ada", "@ada", "https://github.com/ada/", "https://github.com/ada?tab=repositories", "https://github.com/ada/#readme", "https://github.com/ada?tab=repositories&q=org/repo"] {
             assert_eq!(github_user(input), "ada", "{input}");
         }
+        // A repository belongs to somebody, and so does every page in it.
+        for input in [
+            "https://github.com/ada/engine",
+            "github.com/ada/engine",
+            "HTTPS://GitHub.com/ada/engine.git",
+            "https://github.com/ada/engine/issues/5?q=a",
+            "git@github.com:ada/engine.git",
+            "https://gist.github.com/ada/1843",
+        ] {
+            assert_eq!(github_user(input), "ada", "{input}");
+        }
+        assert_eq!((github_user("https://github.com/"), github_user("")), ("", ""));
     }
     #[test]
     fn reads_contributions() {
@@ -418,6 +469,21 @@ mod tests {
     fn steam_names_may_have_quotes() {
         assert_eq!(vdf(r#""name" "The \"Best\" Game""#, "name"), [r#"The "Best" Game"#]);
         assert_eq!(vdf(r#""path" "D:\\Games""#, "path"), [r"D:\Games"]);
+    }
+    #[test]
+    fn steam_ignores_commented_key_values() {
+        let text = r#"
+            // "name" "Old name"
+            "name" // "Not a real value"
+            "name" "The \"Best\" Game" // "name" "Other"
+            "name" "http://example.test"
+        "#;
+        assert_eq!(vdf(text, "name"), [r#"The "Best" Game"#, "http://example.test"]);
+        let libraries = r#"
+            // "path" "C:\\Old"
+            "path" "D:\\Games"
+        "#;
+        assert_eq!(vdf(libraries, "path"), [r"D:\Games"]);
     }
     #[test]
     fn reads_steam() {

@@ -150,6 +150,7 @@ Stopwatch = Hronometrs
 Timer: 1h 30… = Taimeris: 1h 30…
 Delete = Dzēst
 Clear everything = Notīrīt visu
+Delete what is shown = Dzēst parādīto
 Later = Vēlāk
 Not now = Ne tagad
 Earlier = Agrāk

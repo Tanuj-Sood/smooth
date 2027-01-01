@@ -1,6 +1,7 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
 use crate::glass::{fade, fade_late, go, go_at, scale, single, span, ui_color, Glass};
+use crate::springs::{run, swing};
 use crate::{Bitmap, Gfx, Painter};
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
@@ -50,6 +51,19 @@ impl Carrier {
         scale(&self.visual, start(from.scale), 1.0, on, after)?;
         fade(&self.visual, start(0.0), 1.0, time, after)
     }
+    /// Put it where it is by now, for the reason `Glass::settle` gives.
+    pub fn settle(&self) -> Result<()> {
+        let v = &self.visual;
+        match self.gone.get() {
+            Some(t) if Instant::now() < t => Ok(()),
+            Some(_) => fade(v, None, 0.0, Duration::ZERO, Duration::ZERO),
+            None => {
+                crate::parts::glide(v, 0.0, 0.0, None)?;
+                scale(v, None, 1.0, None, Duration::ZERO)?;
+                fade(v, None, 1.0, Duration::ZERO, Duration::ZERO)
+            }
+        }
+    }
     /// Go there and disappear. `run_up`: see `Motion`.
     pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration, run_up: Option<f32>) -> Result<()> {
         self.gone.set(Some(Instant::now() + after + time));
@@ -76,7 +90,7 @@ pub fn hop(v: &Visual, to: (f32, f32), time: Duration) -> Result<()> {
             a.InsertKeyFrameWithEasingFunction(*t, *x, *e)?;
         }
         a.SetDuration(span(time))?;
-        v.StartAnimation(name, &a)
+        run(&v.cast()?, name, &a)
     };
     let (way, to, wide, high) = if to.0 != 0.0 { (h!("Offset.X"), to.0, h!("Scale.Y"), h!("Scale.X")) } else { (h!("Offset.Y"), to.1, h!("Scale.X"), h!("Scale.Y")) };
     move_through(way, &[(0.08, 0.0, &fall), (0.36, to, &rise), (0.64, 0.0, &fall), (0.80, to * 0.16, &rise), (1.0, 0.0, &fall)])?;
@@ -92,7 +106,7 @@ pub fn dip(v: &Visual, to: (f32, f32), on: Option<Spring>) -> Result<()> {
     a.SetPeriod(span(s.period()))?;
     a.SetFinalValue(&single(0.0)?)?;
     a.SetInitialVelocity(down * s.omega * 1.7)?;
-    v.StartAnimation(way, &a)?;
+    swing(&v.cast()?, way, &a, s, 0.0, Duration::ZERO)?;
     scale(v, None, 1.0, on, Duration::ZERO)
 }
 

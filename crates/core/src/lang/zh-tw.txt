@@ -147,6 +147,7 @@ Stopwatch = 碼錶
 Timer: 1h 30… = 計時器：1h 30…
 Delete = 刪除
 Clear everything = 全部清除
+Delete what is shown = 刪除顯示的內容
 Later = 往後
 Not now = 稍後
 Earlier = 往前

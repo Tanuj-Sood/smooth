@@ -79,7 +79,7 @@ pub fn letters(st: &State) -> Vec<(char, f32)> {
     }
 }
 fn searching(st: &State) -> bool {
-    !st.draft(Field::Search).trim().is_empty()
+    !st.query(Field::Search).trim().is_empty()
 }
 
 /// Of the pins with their heading, up to that many rows of them.
@@ -438,7 +438,8 @@ fn results(ui: &mut Ui, mut a: Rect) {
     let mut side = a.cut_right(a.w * 0.4);
     a.cut_right(14.0);
     if st.results.is_empty() {
-        ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
+        let q = st.query(Field::Search);
+        ui.empty(a, g::SEARCH, tr("Nothing found"), &q);
         return;
     }
     for (i, h) in st.results.iter().take(ROWS).enumerate() {
@@ -556,5 +557,19 @@ mod tests {
                 assert!(icons[0].bottom() < icons[2].y);
             }
         }
+    }
+
+    #[test]
+    fn searching_is_active_during_ime_preedit() {
+        let mut st = state(Config::default());
+        assert!(!searching(&st));
+        let mut box_ = smooth_core::edit::TextBox::default();
+        box_.set_preedit("zalo", 4);
+        st.drafts.insert(Field::Search, box_);
+        assert!(searching(&st));
+        st.drafts.get_mut(&Field::Search).unwrap().set_preedit("   ", 3);
+        assert!(!searching(&st));
+        st.drafts.get_mut(&Field::Search).unwrap().preedit = None;
+        assert!(!searching(&st));
     }
 }

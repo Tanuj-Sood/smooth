@@ -3,6 +3,12 @@
 /// The app that is also the desktop.
 pub const EXPLORER: &str = "Microsoft.Windows.Explorer";
 
+/// Whether a foreground change should schedule a window-list refresh: either in game mode,
+/// or when a top-level app window took focus that is missing from the current list.
+pub fn refresh_on_foreground(game: bool, known: bool, ours: bool, stays: bool) -> bool {
+    game || !known && !ours && stays
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Task {
     pub id: String,
@@ -65,10 +71,15 @@ pub fn to_show(windows: &[isize], active: isize) -> Option<isize> {
     windows.iter().find(|w| **w == active).or(windows.first()).copied()
 }
 
-/// The window of a player to bring forward: the one that names the song, as a browser does for the page in front, or else any.
+/// Whether the title of a window names the song, as that of a browser does for the page in front.
+pub fn names(title: &str, song: &str) -> bool {
+    let song = song.trim();
+    !song.is_empty() && title.to_lowercase().contains(&song.to_lowercase())
+}
+
+/// The window of a player to bring forward: the one that names the song, or else any.
 pub fn playing(song: &str, windows: &[(isize, &str)], active: isize) -> Option<isize> {
-    let song = song.trim().to_lowercase();
-    let all = |named: bool| windows.iter().filter(|w| !named || !song.is_empty() && w.1.to_lowercase().contains(&song)).map(|w| w.0).collect::<Vec<_>>();
+    let all = |named: bool| windows.iter().filter(|w| !named || names(w.1, song)).map(|w| w.0).collect::<Vec<_>>();
     to_show(&all(true), active).or_else(|| to_show(&all(false), active))
 }
 
@@ -134,6 +145,24 @@ pub fn begin(windows: &[isize], recent: &[isize], minimized: bool, back: bool) -
         (true, _) => n - 1,
         (false, true) => 0,
         (false, false) => 1 % n,
+    }
+}
+
+/// After keyboard navigation, wait for actual pointer movement before hover may choose a window again.
+pub fn hold_switcher_hover(origin: &mut Option<(i32, i32)>, pointed: &mut Option<isize>, at: (i32, i32)) {
+    *origin = Some(at);
+    *pointed = None;
+}
+
+/// Has the pointer moved more than the slop around its saved position? Release the hold when it has.
+pub fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
+    match *origin {
+        Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
+        Some(_) => {
+            *origin = None;
+            true
+        }
+        None => true,
     }
 }
 
@@ -326,7 +355,8 @@ pub fn media_audio<'a>(source: &str, mixer: impl Iterator<Item = &'a str>, apps:
         .filter(|exe| !exe.is_empty())
         .filter(|exe| same(exe) || file && exe.rsplit('\\').next().is_some_and(same) || apps.clone().any(|(id, program)| same(id) && exe.eq_ignore_ascii_case(program)) || inside(exe));
     let first = all.next()?;
-    all.next().is_none().then_some(first)
+    let Some(second) = all.next() else { return Some(first) };
+    (inside(first) && inside(second) && all.all(inside)).then_some(first)
 }
 
 /// Something pinned to the Windows taskbar.
@@ -494,6 +524,22 @@ mod tests {
         used(&mut recent, video);
         used(&mut recent, game);
         assert_eq!(by_use(&[video, game, browser, notes], &recent), [game, video, browser, notes]);
+    }
+    #[test]
+    fn keyboard_navigation_holds_hover_again_after_it_was_released() {
+        let mut origin = Some((100, 100));
+        assert!(pointer_moved(&mut origin, (120, 100)));
+        let mut pointed = Some(1);
+        // The pointer chose a window. A later keyboard choice must not be replaced by a new hit under the same pointer.
+        hold_switcher_hover(&mut origin, &mut pointed, (120, 100));
+        assert_eq!(pointed, None);
+        assert!(!pointer_moved(&mut origin, (120, 100)));
+        assert!(!pointer_moved(&mut origin, (124, 97)));
+        assert!(pointer_moved(&mut origin, (125, 100)));
+        assert_eq!(origin, None);
+        pointed = Some(3);
+        hold_switcher_hover(&mut origin, &mut pointed, (125, 100));
+        assert_eq!((origin, pointed), (Some((125, 100)), None));
     }
     #[test]
     fn windows_that_were_never_used_keep_their_order() {
@@ -749,6 +795,13 @@ mod tests {
         assert_eq!(find("Store!Music", r"C:\Apps"), Some(player));
         assert_eq!((find("player.exe", ""), find("", ""), find("Unknown", "")), (None, None, None));
         assert_eq!(media_audio("PLAYER.EXE", ["", player].into_iter(), apps.into_iter(), ""), Some(player));
+        let pkg = r"C:\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.5.0.0_x64__nzyj5cx40ttqa";
+        let (agent, ui) = (
+            r"C:\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.5.0.0_x64__nzyj5cx40ttqa\AMPLibraryAgent.exe",
+            r"C:\Program Files\WindowsApps\AppleInc.AppleMusicWin_1.5.0.0_x64__nzyj5cx40ttqa\AppleMusic.exe",
+        );
+        assert_eq!(media_audio("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", [agent, ui].into_iter(), [].into_iter(), pkg), Some(agent));
+        assert_eq!(media_audio("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", [agent, other].into_iter(), [("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", other)].into_iter(), pkg), None);
     }
     #[test]
     fn the_window_with_the_song_in_its_title() {
@@ -775,5 +828,13 @@ mod tests {
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Tool.exe", &apps), None);
         assert_eq!(match_app("Unknown", r"C:\L\tool.exe", &apps), None);
         assert_eq!(match_app("", "", &[("a", "")]), None);
+    }
+    #[test]
+    fn unknown_foreground_app_window_triggers_refresh() {
+        assert!(refresh_on_foreground(true, true, false, false), "game mode keeps refreshing");
+        assert!(refresh_on_foreground(false, false, false, true), "missing app window restored to foreground");
+        assert!(!refresh_on_foreground(false, true, false, true), "already known");
+        assert!(!refresh_on_foreground(false, false, true, true), "our own window");
+        assert!(!refresh_on_foreground(false, false, false, false), "desktop, popup, or non-taskbar window");
     }
 }

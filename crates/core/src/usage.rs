@@ -2,6 +2,8 @@
 use crate::config::{Ai, Number, Showing};
 use crate::date::{Date, DAY};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 mod asked;
 mod money;
@@ -184,10 +186,12 @@ fn moment(v: &Value) -> Option<i64> {
         let seconds = if s.as_bytes().get(16) == Some(&b':') { part(17..19)? } else { 0 };
         t += part(11..13)? * 3600 + part(14..16)? * 60 + seconds;
     }
-    // `+02:00` at the end.
-    let zone = s.len().checked_sub(6).and_then(|i| s.get(i..)).filter(|z| s.len() > 19 && z.starts_with(['+', '-']) && z.as_bytes()[3] == b':');
+    // `+02:00` at the end, or `+0200`, which is what `strftime` writes, or `+02`. The end of a day alone, `-02`, is none.
+    let end = |n: usize| s.len().checked_sub(n).and_then(|i| s.get(i..)).filter(|z| s.len() > 18 && z.starts_with(['+', '-']));
+    let zone = end(6).filter(|z| z.as_bytes()[3] == b':').or_else(|| end(5).or_else(|| end(3)).filter(|z| z.bytes().skip(1).all(|b| b.is_ascii_digit())));
     if let Some(z) = zone {
-        let away = z.get(1..3)?.parse::<i64>().ok()? * 3600 + z.get(4..6)?.parse::<i64>().ok()? * 60;
+        let minutes = if z.len() > 3 { z.get(z.len() - 2..)?.parse::<i64>().ok()? } else { 0 };
+        let away = z.get(1..3)?.parse::<i64>().ok()? * 3600 + minutes * 60;
         t -= if z.starts_with('-') { -away } else { away };
     }
     Some(t)
@@ -246,6 +250,40 @@ pub fn claude_note(old: &str, json: &str) -> Option<String> {
     Some(serde_json::json!({ "rate_limits": limits, "sessions": said }).to_string())
 }
 
+/// Codex keeps writing to the day a chat began, even when it is resumed months later.
+/// Rank the files across all YYYY/MM/DD folders before limiting how many tails we read.
+pub fn codex_files(root: &Path) -> Vec<(i64, PathBuf)> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    fn folders(dir: &Path, digits: usize) -> impl Iterator<Item = PathBuf> {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(move |e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            (s.len() == digits && s.bytes().all(|b| b.is_ascii_digit()) && e.file_type().ok()?.is_dir()).then(|| e.path())
+        })
+    }
+
+    let days = folders(root, 4).flat_map(|y| folders(&y, 2)).flat_map(|m| folders(&m, 2));
+    let mut newest = BinaryHeap::new();
+    for day in days {
+        for entry in std::fs::read_dir(day).into_iter().flatten().flatten() {
+            // On Windows the directory entry already has the times. Do not open every chat.
+            let Ok(meta) = entry.metadata() else { continue };
+            let path = entry.path();
+            if !meta.is_file() || path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            let Ok(at) = meta.modified() else { continue };
+            newest.push(Reverse((at, path)));
+            if newest.len() > 12 {
+                newest.pop();
+            }
+        }
+    }
+    newest.into_sorted_vec().into_iter().map(|Reverse((t, f))| (t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64, f)).collect()
+}
+
 /// The time of a session file says little: what was written last can be about something else, and Windows may still show an
 /// older time than what is in it already. So the readings themselves are compared.
 pub fn newest_codex<T>(files: &[(i64, T)], signed_in: Option<i64>, read: impl Fn(&T) -> Option<Vec<u8>>) -> Option<Plan> {
@@ -294,9 +332,11 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
         let mut windows = vec![];
         for k in ["primary", "secondary"] {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
+            // One unavailable window does not make the other reading stale.
+            let Some(used) = percentage(w, &["used_percent", "usedPercent"]) else { continue };
             let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
             let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t))).unwrap_or(0);
-            windows.push(Window { label: String::new(), used: percentage(w, &["used_percent", "usedPercent"])?, resets_at, length: long, worth: None });
+            windows.push(Window { label: String::new(), used, resets_at, length: long, worth: None });
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, ..Default::default() })
     })
@@ -492,6 +532,26 @@ mod tests {
         assert_eq!(codex(f, 100).unwrap().windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
     }
     #[test]
+    fn one_unavailable_codex_window_does_not_hide_the_other() {
+        let old =
+            r#"{"timestamp":100,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10,"resets_at":500},"secondary":{"used_percent":20,"resets_at":1000}}}}"#;
+        let current =
+            r#"{"timestamp":200,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":91,"resets_at":600},"secondary":{"used_percent":null,"resets_at":1000}}}}"#;
+        let lines = format!("{old}\n{current}");
+        let expected = [win(91.0, 600, 18000)];
+        let plan = codex(&lines, 300).unwrap();
+        assert_eq!((plan.seen, plan.windows.as_slice()), (200, &expected[..]));
+        let plan = newest_codex(&[(300, lines)], Some(150), |s| Some(s.as_bytes().to_vec())).unwrap();
+        assert_eq!((plan.seen, plan.windows.as_slice()), (200, &[win(91.0, 600, 18000)][..]));
+        assert_eq!(turn(10.0, plan.windows[0].used), Some(Turn::NearlyOut));
+        let current = r#"{"timestamp":200,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":"NaN"},"secondary":{"used_percent":53,"resets_at":1000}}}}"#;
+        assert_eq!(codex(&format!("{old}\n{current}"), 300).unwrap().windows, [win(53.0, 1000, 7 * DAY)]);
+        let no_reading = current.replace("53", "null");
+        let plan = codex(&format!("{old}\n{no_reading}"), 300).unwrap();
+        assert_eq!((plan.seen, plan.windows.as_slice()), (100, &[win(10.0, 500, 18000), win(20.0, 1000, 7 * DAY)][..]));
+        assert!(codex(&no_reading, 300).is_none());
+    }
+    #[test]
     fn a_newer_reading_counts_even_in_a_file_that_looks_older() {
         let line = |at: i64, used: i64| format!(r#"{{"timestamp":{at},"payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":{used},"resets_at":700}}}}}}}}"#);
         let files = [(300, line(100, 10)), (50, line(200, 20))];
@@ -609,6 +669,15 @@ mod tests {
         assert_eq!(m("1970-01-01T05:30+05:30"), Some(0));
         assert_eq!(m("1969-12-31T16:00-08:00"), Some(0));
         assert_eq!(m("1970-01-01T05:30:07+05:30"), Some(7));
+        // What `strftime("%z")` writes.
+        assert_eq!(m("1970-01-01T05:30:00+0530"), Some(0));
+        assert_eq!(m("1969-12-31T16:00-0800"), Some(0));
+        assert_eq!(m("1970-01-01T05:30:07+0530"), Some(7));
+        // Whole hours, as PostgreSQL writes them.
+        assert_eq!(m("1970-01-01T05:00:07+05"), Some(7));
+        assert_eq!(m("1969-12-31 16:00:00.250-08"), Some(0));
+        assert_eq!(m("1969-12-31T16:00-08"), Some(0));
+        assert_eq!((m("1970-01-02"), m("1970-01-01T00:00:09")), (Some(DAY), Some(9)));
         assert_eq!(m("1970-01-01T00:01Z"), Some(60));
         assert_eq!(m("1970-01-01T00:00:05.250Z"), Some(5));
         assert_eq!(moment(&serde_json::json!(1_700_000_000_000i64)), Some(1_700_000_000));

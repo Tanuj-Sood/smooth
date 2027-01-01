@@ -82,9 +82,16 @@ fn shortcuts(dir: &Path) -> Vec<PathBuf> {
 fn desktops() -> impl Iterator<Item = PathBuf> {
     [&FOLDERID_Desktop, &FOLDERID_PublicDesktop].into_iter().filter_map(known_dir)
 }
+/// Without the shortcuts that go by the name of a known app. Windows takes some milliseconds to read one, and most
+/// programs have one in the Start menu too.
+fn unknown(files: Vec<PathBuf>, known: &[(App, bool)]) -> Vec<PathBuf> {
+    let names: std::collections::HashSet<String> = known.iter().map(|a| a.0.name.to_lowercase()).collect();
+    files.into_iter().filter(|f| !f.file_stem().is_some_and(|n| names.contains(&n.to_string_lossy().to_lowercase()))).collect()
+}
 /// Many games put a shortcut there and none into the Start menu.
-fn on_desktop() -> Vec<(App, bool)> {
-    let found = desktops().flat_map(|d| shortcuts(&d)).filter_map(|path| {
+fn on_desktop(known: &[(App, bool)]) -> Vec<(App, bool)> {
+    let files = unknown(desktops().flat_map(|d| shortcuts(&d)).collect(), known);
+    let found = files.into_iter().filter_map(|path| {
         let id = path.to_string_lossy().into_owned();
         let app = App { name: path.file_stem()?.to_string_lossy().into_owned(), ..Default::default() };
         if path.extension()?.eq_ignore_ascii_case("url") {
@@ -129,7 +136,7 @@ pub fn sort_into_folders(apps: &mut [App]) {
                     walk(&p, name.as_deref(), depth + 1, shown, skip, out);
                 }
             } else if p.extension().is_some_and(|e| ["lnk", "url", "appref-ms"].iter().any(|x| e.eq_ignore_ascii_case(x))) {
-                out.extend(shown(&p).map(|n| (n, folder.map(str::to_string))));
+                out.extend(shown(&p).map(|n| (smooth_core::applist::shortcut_name(&n).to_owned(), folder.map(str::to_string))));
             }
         }
     }
@@ -163,7 +170,8 @@ pub fn installed() -> Vec<App> {
                 let Ok(name) = i.GetDisplayName(SIGDN_NORMALDISPLAY) else { continue };
                 let i = i.cast::<IShellItem2>().ok();
                 let get = |k| i.as_ref().map(|i| prop(i, k)).unwrap_or_default();
-                let mut a = App { id: take(id), name: take(name), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
+                let name = take(name);
+                let mut a = App { id: take(id), name: smooth_core::applist::shortcut_name(&name).to_owned(), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
                 if a.id.contains('!') {
                     a.place = get(&PACKAGE_PLACE);
                     a.remove = removable(get(&PACKAGE_NAME));
@@ -174,7 +182,7 @@ pub fn installed() -> Vec<App> {
         }
     };
     let mut v = read().unwrap_or_default();
-    v.extend(new_ones(&v, on_desktop()));
+    v.extend(new_ones(&v, on_desktop(&v)));
     let mut v = own_targets(v);
     // Manuals and web links next to programs only get in the way.
     v.retain(|a| {
@@ -267,6 +275,10 @@ pub fn uninstall(r: &Remove) -> std::result::Result<bool, String> {
     if crate::util::run(&program, &args, false) {
         return Ok(true);
     }
+    // Asked through Explorer, there is no error that would say more.
+    if crate::wins::raised() {
+        return Err(String::new());
+    }
     let e = Error::from_thread();
     if e.code() == ERROR_CANCELLED.to_hresult() {
         Ok(false)
@@ -349,6 +361,25 @@ fn unplated<'a>(names: impl Iterator<Item = &'a str>, stem: &str, px: u32, light
     // The next bigger one, or else the biggest there is.
     fits.min_by_key(|(size, _)| if *size >= px { (0, *size) } else { (1, u32::MAX - size) }).map(|f| f.1)
 }
+/// Whether default unplated art keeps its contrast on a pale bar: enough solid ink is dark or
+/// colourful rather than near-white. A white monochrome mark would vanish on light glass, so the
+/// fallback to that art is refused then.
+fn unplated_reads_on_light(p: &Pixels) -> bool {
+    let (mut ink, mut strong) = (0u64, 0u64);
+    for q in p.bgra.as_chunks::<4>().0 {
+        if q[3] < 200 {
+            continue;
+        }
+        ink += 1;
+        let (b, g, r) = (q[0] as u32, q[1] as u32, q[2] as u32);
+        let lum = (2126 * r + 7152 * g + 722 * b) / 10000;
+        let sat = r.max(g).max(b) - r.min(g).min(b);
+        if lum < 190 || sat > 40 {
+            strong += 1;
+        }
+    }
+    ink == 0 || strong * 100 >= ink * 35
+}
 /// The icon of a packaged app without the plate Windows puts behind it for the Start menu. Its own taskbar shows it like this.
 fn bare(id: &str, px: i32, light: bool) -> Option<Pixels> {
     if !id.contains('!') || id.contains('\\') {
@@ -369,8 +400,19 @@ fn bare(id: &str, px: i32, light: bool) -> Option<Pixels> {
         let stem = p.file_name()?.to_str()?.split('.').next()?.to_string();
         let dir = p.parent()?;
         let names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|f| f.file_name().into_string().ok()).collect();
-        let best = unplated(names.iter().map(String::as_str), &stem, px as u32, light)?;
-        image::load(&dir.join(best).to_string_lossy(), px as u32).ok()
+        // The light-specific art is preferred on a pale bar. When the app ships none, its default
+        // unplated picture may still be a dark or colourful mark (the Settings gear is grey), in
+        // which case it is better than the plate Windows hands back; only a white mark is refused.
+        let (best, themed) = match unplated(names.iter().map(String::as_str), &stem, px as u32, light) {
+            Some(f) => (f, true),
+            None if light => (unplated(names.iter().map(String::as_str), &stem, px as u32, false)?, false),
+            None => return None,
+        };
+        let pic = image::load(&dir.join(best).to_string_lossy(), px as u32).ok()?;
+        if light && !themed && !unplated_reads_on_light(&pic) {
+            return None;
+        }
+        Some(pic)
     })
 }
 
@@ -384,8 +426,22 @@ pub fn icon(id: &str, px: i32, light: bool) -> Option<Pixels> {
     }
     unsafe {
         let it = item(id).ok()?;
-        if let Some(p) = drawn(&it, px) {
+        let own = match drawn(&it, px, false) {
+            // Shortcuts to an address do this. Many games have one.
+            Err(e) if e.code() == E_NOINTERFACE => {
+                let id = id.to_string();
+                apart(move || drawn(&item(&id).ok()?, px, true).ok()?).flatten()
+            }
+            p => p.ok().flatten(),
+        };
+        if let Some(p) = own {
             return Some(image::trim(p));
+        }
+        // A stale icon location on a shortcut can leave only the generic shell picture.
+        if Path::new(id).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+            if let Some(p) = target_icon(&it, px) {
+                return Some(image::trim(p));
+            }
         }
         let f: IShellItemImageFactory = it.cast().ok()?;
         let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
@@ -394,41 +450,67 @@ pub fn icon(id: &str, px: i32, light: bool) -> Option<Pixels> {
         p.map(image::trim)
     }
 }
+fn target_icon(link: &IShellItem, px: i32) -> Option<Pixels> {
+    let target = prop(&link.cast().ok()?, &PKEY_Link_TargetParsingPath);
+    // Never follow another shortcut or ask for a network file.
+    if target.get(1..3) != Some(":\\") || !Path::new(&target).extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    in_file(&HSTRING::from(target), 0, px)
+}
+
 /// Is there an icon in this program, or in what a shortcut names? Some only give one to their windows.
 pub fn has_icon(path: &str) -> bool {
     let any = |p: PCWSTR| unsafe { ExtractIconExW(p, -1, None, None, 0) > 0 };
-    if !path.to_lowercase().ends_with(".lnk") {
-        return any(PCWSTR(HSTRING::from(path).as_ptr()));
-    }
     let named = || unsafe {
         let x: IExtractIconW = item(path).ok()?.BindToHandler(None, &BHID_SFUIObject).ok()?;
         let (mut file, mut index, mut how) = ([0u16; 1024], 0, 0);
         x.GetIconLocation(GIL_FORSHELL, &mut file, &mut index, &mut how).ok()?;
         (how & GIL_NOTFILENAME == 0 && file[0] != 0 && any(PCWSTR(file.as_ptr()))).then_some(())
     };
-    named().is_some() || any(PCWSTR(HSTRING::from(behind(path).0).as_ptr()))
+    let own = if path.to_lowercase().ends_with(".lnk") { named().is_some() } else { any(PCWSTR(HSTRING::from(path).as_ptr())) };
+    // Windows lists many programs by a folder it knows, as in `{1AC14E77-…}\cmd.exe`. That is no place on the disk.
+    own || any(PCWSTR(HSTRING::from(behind(path).0).as_ptr()))
+}
+/// Some handlers refuse to work on a thread that shares its objects with others.
+fn apart<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let own = std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let r = f();
+        CoUninitialize();
+        r
+    });
+    own.join().ok()
+}
+/// Is this place on a drive? It can come as an address, too.
+fn on_a_drive(place: &str) -> bool {
+    place.strip_prefix("file:///").unwrap_or(place).get(1..2) == Some(":")
 }
 /// The icon straight from the file it is in. The usual way leaves every icon it has touched in a
 /// list of the shell's, at 256×256 and for as long as the process lives: 48 MB for all apps here.
-fn drawn(it: &IShellItem, px: i32) -> Option<Pixels> {
+/// With `near` only from a drive: a shortcut that was downloaded must not lead to a computer of somebody else.
+fn drawn(it: &IShellItem, px: i32, near: bool) -> Result<Option<Pixels>> {
     unsafe {
-        let x: IExtractIconW = it.BindToHandler(None, &BHID_SFUIObject).ok()?;
+        let x: IExtractIconW = it.BindToHandler(None, &BHID_SFUIObject)?;
         let (mut path, mut index, mut flags) = ([0u16; 1024], 0, 0);
-        x.GetIconLocation(GIL_FORSHELL, &mut path, &mut index, &mut flags).ok()?;
+        x.GetIconLocation(GIL_FORSHELL, &mut path, &mut index, &mut flags)?;
+        if near && !on_a_drive(&crate::util::text(&path)) {
+            return Ok(None);
+        }
         if flags & GIL_NOTFILENAME == 0 {
-            return in_file(PCWSTR(path.as_ptr()), index, px);
+            return Ok(in_file(PCWSTR(path.as_ptr()), index, px));
         }
         let mut h = HICON::default();
         // Nothing comes back for a size the program does not have, and the usual way puts a frame around a small icon.
         for s in [px, 128, 64, 48, 32] {
-            x.Extract(PCWSTR(path.as_ptr()), index as u32, Some(&mut h), None, s as u32).ok()?;
+            x.Extract(PCWSTR(path.as_ptr()), index as u32, Some(&mut h), None, s as u32)?;
             if !h.is_invalid() {
                 break;
             }
         }
         let p = image::from_hicon(h);
         let _ = DestroyIcon(h);
-        p
+        Ok(p)
     }
 }
 fn in_file(path: impl Param<PCWSTR>, index: i32, px: i32) -> Option<Pixels> {
@@ -454,18 +536,15 @@ pub fn preview(path: &str, px: i32) -> Option<Pixels> {
 /// Tool take files in no other way.
 fn open_with(path: &str, part: &str) -> bool {
     let (path, part) = (path.to_string(), part.to_string());
-    // The handlers refuse to work on a thread that shares its objects with others.
-    let own = std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let own = apart(move || {
         let done = invoke(&path, &part).is_ok();
         if done {
             // Leaving at once would take the request along.
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
-        CoUninitialize();
         done
     });
-    own.join().unwrap_or(false)
+    own.unwrap_or(false)
 }
 fn invoke(path: &str, part: &str) -> Result<()> {
     unsafe {
@@ -486,6 +565,11 @@ fn invoke(path: &str, part: &str) -> Result<()> {
 }
 /// Open a picture where it can be drawn on: in the Snipping Tool, or in whatever edits pictures here.
 pub fn draw_on(path: &str) -> bool {
+    // The Snipping Tool would get the rights of an administrator from us, and the desktop cannot hand it a file. It can
+    // with Paint; not every Windows has something else that edits pictures.
+    if crate::wins::raised() {
+        return open_files("Microsoft.Paint_8wekyb3d8bbwe!App", "", &[path.into()]);
+    }
     unsafe {
         let snip = || -> Result<u32> {
             let m: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL)?;
@@ -563,6 +647,10 @@ pub fn launch(id: &str, admin: bool) -> bool {
     if id.starts_with("steam:") {
         return crate::util::open(id);
     }
+    // Not every Windows lists it, and the desktop, which opens it then, does not say so.
+    if id == EXPLORER && !admin && crate::wins::raised() {
+        return crate::util::open(&crate::util::explorer());
+    }
     let direct = id.contains(":\\");
     if admin && !direct {
         // Only a real program can be started as administrator.
@@ -587,6 +675,10 @@ pub fn open_files(id: &str, exe: &str, files: &[String]) -> bool {
         return crate::util::run(id, &args(""), false);
     }
     if id.contains('!') {
+        // Asked for by us, even an app from the Store gets our rights. The desktop can only pass the files as arguments.
+        if crate::wins::raised() {
+            return crate::util::run(&format!("shell:AppsFolder\\{id}"), &args(""), false);
+        }
         // It says yes to the usual way, but may open without the picture.
         if id.starts_with("Microsoft.ScreenSketch_") && files.iter().all(|f| open_with(f, "screensketch")) {
             return true;
@@ -949,6 +1041,13 @@ mod tests {
         assert_eq!(names, ["Play the game", "Another profile", "A link"]);
     }
     #[test]
+    fn shortcuts_of_known_apps_are_not_read() {
+        let known = ["Mail", "Żagle 2.0"].map(|n| (App { name: n.into(), ..Default::default() }, false));
+        let files = ["mail.lnk", "Mail 2.lnk", "ŻAGLE 2.0.LNK", "Żagle.lnk", "MAIL.url", "Game.url"].map(|f| Path::new(r"C:\Users\a\Desktop").join(f));
+        let left = unknown(files.to_vec(), &known);
+        assert_eq!(left, [&files[1], &files[3], &files[5]].map(PathBuf::clone));
+    }
+    #[test]
     fn only_links_of_launchers_are_games() {
         assert!(starts_a_game("[InternetShortcut]\r\nIconIndex=0\r\nURL=com.epicgames.launcher://apps/x?action=launch\r\n"));
         for other in ["https://example.com", "HTTP://example.com", "file:///C:/a.exe", "steam://rungameid/1", "://x", r"C:\a.exe", ""] {
@@ -967,6 +1066,17 @@ mod tests {
         assert!(s.news() && !s.news());
         drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn unplated_ink_that_reads_on_light_is_told_from_a_white_mark() {
+        let grey = [120u8, 120, 120, 255];
+        let blue = [200, 120, 20, 255];
+        let gear = Pixels { w: 2, h: 2, bgra: [grey, blue, grey, blue].concat() };
+        assert!(unplated_reads_on_light(&gear), "a grey and blue gear contrasts with white");
+        let white = Pixels { w: 2, h: 2, bgra: vec![255; 16] };
+        assert!(!unplated_reads_on_light(&white), "a white mark would vanish on a light bar");
+        let empty = Pixels { w: 1, h: 1, bgra: vec![0; 4] };
+        assert!(unplated_reads_on_light(&empty), "no ink is not a reason to refuse");
     }
     #[test]
     fn the_picture_without_a_plate() {
@@ -1000,8 +1110,20 @@ mod tests {
     }
     #[test]
     fn programs_with_and_without_an_icon() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         assert!(has_icon(&format!("{}\\explorer.exe", std::env::var("SystemRoot").unwrap())));
         assert!(!has_icon(&std::env::current_exe().unwrap().to_string_lossy()), "tests are built without one");
+        assert!(has_icon(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe"), "how the Start menu calls it");
+    }
+    #[test]
+    fn a_shortcut_can_borrow_the_icon_of_its_target() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let path = std::env::temp_dir().join(format!("smooth-target-icon-{}.lnk", std::process::id()));
+        write_link(&path, &crate::util::explorer(), "", "").unwrap();
+        let link = item(&path.to_string_lossy()).unwrap();
+        let picture = target_icon(&link, 48);
+        let _ = std::fs::remove_file(path);
+        assert!(picture.is_some());
     }
     #[test]
     fn a_shortcut_of_a_program_without_an_icon_has_none_either() {
@@ -1025,6 +1147,24 @@ mod tests {
         assert!(has_icon(&custom.to_string_lossy()), "the shortcut names an icon of its own");
         assert!(has_icon(&format!(r"{windows}\explorer.exe")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn icons_from_other_computers_are_left_alone() {
+        assert!(on_a_drive(r"C:\Games\x.exe") && on_a_drive("file:///D:/Games/x.ico"));
+        for p in [r"\\server\x.ico", "//server/x.ico", r"\\?\UNC\server\x.ico", "file://server/x.ico", "file:////server/x.ico", "file:///%5C%5Cserver/x.ico", "https://a.b/x.ico", ""] {
+            assert!(!on_a_drive(p), "{p}");
+        }
+    }
+    #[test]
+    fn a_shortcut_to_an_address_has_the_icon_it_names() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let windows = std::env::var("SystemRoot").unwrap();
+        let (file, program) = (std::env::temp_dir().join(format!("smooth-address-{}.url", std::process::id())), format!(r"{windows}\explorer.exe"));
+        std::fs::write(&file, format!("[InternetShortcut]\r\nURL=com.epicgames.launcher://apps/x?action=launch\r\nIconIndex=0\r\nIconFile={program}\r\n")).unwrap();
+        let (is, should) = (icon(&file.to_string_lossy(), 64, false), icon(&program, 64, false));
+        std::fs::remove_file(&file).unwrap();
+        let (is, should) = (is.unwrap(), should.unwrap());
+        assert!((is.w, is.h) == (should.w, should.h) && is.bgra == should.bgra);
     }
     #[test]
     fn a_document_is_forgotten_but_not_deleted() {

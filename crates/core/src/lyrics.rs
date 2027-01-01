@@ -27,7 +27,8 @@ fn time(s: &str) -> Option<f64> {
 /// Lines like `[01:02.50] words`, with several times in front if they are sung again.
 pub fn parse(lrc: &str) -> Vec<Line> {
     let (mut out, mut offset) = (vec![], 0.0);
-    for l in lrc.lines() {
+    // Some LRC text starts with the UTF-8 signature. It is not part of the first tag.
+    for l in lrc.strip_prefix('\u{feff}').unwrap_or(lrc).lines() {
         let (mut rest, mut times) = (l.trim(), vec![]);
         while let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
             if let Some(t) = time(tag) {
@@ -69,6 +70,17 @@ fn plain(title: &str) -> String {
         t
     }
 }
+/// Apple Music for Windows reports “artist — album” as the artist in its media session.
+pub fn lookup_artist<'a>(app: &str, artist: &'a str) -> &'a str {
+    if !app.eq_ignore_ascii_case("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App") {
+        return artist;
+    }
+    match artist.split_once(" — ") {
+        Some((name, album)) if !name.trim().is_empty() && !album.trim().is_empty() => name.trim(),
+        _ => artist,
+    }
+}
+
 /// Where to ask for a song; `None` for what is hardly one.
 pub fn address(title: &str, artist: &str, duration: f64) -> Option<String> {
     let artist = artist.trim().trim_end_matches(" - Topic").trim_end_matches("VEVO").trim();
@@ -112,6 +124,19 @@ mod tests {
         assert_eq!([0.0, 12.5, 29.0, 500.0].map(|t| line_at(&l, t)), [None, Some(0), Some(1), Some(3)]);
     }
     #[test]
+    fn a_utf8_bom_does_not_hide_the_first_lyric_or_offset() {
+        let lines = "[00:01.00]first\r\n[00:02.00]second";
+        assert_eq!(parse(&format!("\u{feff}{lines}")), parse(lines));
+        let with_offset = format!("[offset:500]\r\n{lines}");
+        assert_eq!(parse(&format!("\u{feff}{with_offset}")), parse(&with_offset));
+        let answer = serde_json::json!([{"duration": 80.0, "syncedLyrics": format!("\u{feff}{lines}")}]);
+        let recordings = songs(&answer.to_string());
+        let recording = pick(&recordings, 80.0).expect("a two-line recording with a BOM is still synchronized");
+        assert_eq!(&*recording.lines, parse(lines));
+        assert_eq!(line_at(&recording.lines, 1.5), Some(0));
+        assert_eq!(parse("[00:01.00]text\u{feff}here")[0].text, "text\u{feff}here", "only a leading BOM is removed");
+    }
+    #[test]
     fn asks_for_the_song_itself() {
         for (title, want) in [
             ("Song (feat. Other) [Official Video]", "Song"),
@@ -131,6 +156,15 @@ mod tests {
         // Such channels are written without spaces.
         assert_eq!(address("A Band - Song", "ABandVEVO", 200.0).unwrap(), "https://lrclib.net/api/search?track_name=Song&artist_name=A%20Band");
         assert_eq!((address("Talk", "", 200.0), address("Talk", "Channel", 5000.0), address(" ", "x", 200.0)), (None, None, None));
+    }
+    #[test]
+    fn apple_music_puts_the_album_in_the_artist_field() {
+        let app = "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";
+        let artist = "Taylor Swift — evermore (deluxe version)";
+        assert_eq!(address("champagne problems", lookup_artist(app, artist), 244.0), address("champagne problems", "Taylor Swift", 244.0));
+        assert_eq!(lookup_artist(app, "Taylor Swift"), "Taylor Swift");
+        assert_eq!(lookup_artist(app, "Artist — "), "Artist — ");
+        assert_eq!(lookup_artist("OtherPlayer", artist), artist);
     }
     #[test]
     fn takes_the_recording_of_the_same_length() {

@@ -198,7 +198,8 @@ impl App {
     pub fn list_clips(&mut self) {
         let st = &mut self.st;
         let on = st.clips.get(st.selected).copied();
-        st.clips = st.stash.find(st.draft(Field::Clips), st.sort);
+        let q = st.query(Field::Clips).into_owned();
+        st.clips = st.stash.find(&q, st.sort);
         let at = on.and_then(|o| st.clips.iter().position(|c| *c == o));
         st.selected = at.unwrap_or(st.selected.min(st.clips.len().saturating_sub(1)));
         self.dirty |= topic::LISTS;
@@ -273,7 +274,7 @@ impl App {
                     VK_RETURN if ctrl => Act::StashCopy(id),
                     VK_RETURN => Act::Paste(id),
                     VK_P if ctrl => Act::StashPin(id),
-                    VK_SPACE if !ctrl && self.st.draft(Field::Clips).is_empty() => Act::Peek,
+                    VK_SPACE if !ctrl && self.st.query(Field::Clips).is_empty() => Act::Peek,
                     // These belong to the text of the search as long as they can do something there.
                     VK_C if ctrl && text.is_none_or(|t| t.selected().is_empty()) => Act::StashCopy(id),
                     VK_DELETE if text.is_none_or(|t| t.selected().is_empty() && t.caret == t.len()) => Act::StashDelete(id),
@@ -361,7 +362,7 @@ impl App {
             if !self.put(&k) {
                 return;
             }
-            wins::activate(p.to);
+            self.activate(p.to);
         }
         if p.since.elapsed() > Duration::from_secs(3) || !wins::exists(p.to) {
             return self.say(tr("Copied"), tr("Ctrl+V puts it where you want it"));
@@ -465,9 +466,10 @@ impl App {
         self.expect();
         self.close(false);
         self.drop_shot();
+        let link = self.link.clone();
         util::thread("edit", move || {
             vault::lend(&path);
-            apps::draw_on(&path);
+            crate::acts::tell(&link, apps::draw_on(&path), crate::acts::named(&path));
         });
     }
 

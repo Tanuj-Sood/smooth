@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 pub const HOLD: Duration = Duration::from_millis(500);
 /// Travel that is still a tap, in units of the interface.
 const TREMBLE: f32 = 10.0;
-/// A finger that has rested this long before it lifts has stopped the list.
+/// A finger that has rested this long has stopped the list.
 const STOPPED: Duration = Duration::from_millis(80);
 /// Nobody follows a list that goes faster, in units per second.
 const FASTEST: f32 = 5000.0;
@@ -103,13 +103,14 @@ impl Finger {
                 }
             }
             Doing::Scrolling => {
-                let time = now.saturating_duration_since(self.at).as_secs_f32();
+                let since = now.saturating_duration_since(self.at);
+                let time = since.as_secs_f32();
                 // Several reports can come at the same time. The next one makes up for it.
                 if time < 0.0005 {
                     return Step::Nothing;
                 }
                 let by = self.y - y;
-                self.speed += (by / time - self.speed) * 0.5;
+                self.speed = if since >= STOPPED { 0.0 } else { self.speed + (by / time - self.speed) * 0.5 };
                 (self.y, self.at) = (y, now);
                 Step::Scroll(by)
             }
@@ -120,7 +121,7 @@ impl Finger {
         match self.doing {
             Doing::Resting if self.under != Under::Moving => Lift::Tap,
             Doing::Dragging => Lift::Drop,
-            Doing::Scrolling if now.saturating_duration_since(self.at) < STOPPED => Lift::Push(self.speed.clamp(-FASTEST, FASTEST)),
+            Doing::Scrolling if self.speed != 0.0 && now.saturating_duration_since(self.at) < STOPPED => Lift::Push(self.speed.clamp(-FASTEST, FASTEST)),
             _ => Lift::Nothing,
         }
     }
@@ -185,6 +186,18 @@ mod tests {
         assert_eq!(f.lift(ms(t, 400)), Lift::Nothing);
         f.moved((0.0, -5000.0), ms(t, 110));
         assert_eq!(f.lift(ms(t, 111)), Lift::Push(FASTEST));
+    }
+
+    #[test]
+    fn a_list_forgets_its_speed_when_the_finger_pauses() {
+        let t = Instant::now();
+        let mut f = Finger::down(Under::Page, (0.0, 100.0), t);
+        assert_eq!(f.moved((0.0, 80.0), ms(t, 10)), Step::Nothing);
+        assert_eq!(f.moved((0.0, 50.0), ms(t, 20)), Step::Scroll(30.0));
+        assert_eq!(f.moved((0.0, 52.0), ms(t, 200)), Step::Scroll(-2.0));
+        assert_eq!(f.lift(ms(t, 201)), Lift::Nothing);
+        assert_eq!(f.moved((0.0, 72.0), ms(t, 210)), Step::Scroll(-20.0));
+        assert!(matches!(f.lift(ms(t, 211)), Lift::Push(v) if v < 0.0));
     }
 
     #[test]

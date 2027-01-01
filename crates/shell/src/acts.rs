@@ -32,16 +32,36 @@ pub struct At {
 }
 
 /// Open an address, a file or a program, or what stands in for it. Takes a while, so call it on its own thread.
-pub fn launch(tools: &Tools, target: &str) {
+pub fn launch(tools: &Tools, target: &str) -> bool {
     vault::lend(target);
-    if let Some((t, words)) = Tool::of(target, std::path::Path::new(target).is_dir()) {
+    // Only Explorer knows the names Windows has for its folders.
+    let place = Some(target).filter(|t| t.starts_with("shell:") && tools.chosen(Tool::Files).is_some()).and_then(util::place);
+    let at = place.as_deref().unwrap_or(target);
+    if let Some((t, words)) = Tool::of(at, std::path::Path::new(at).is_dir()) {
         // One that is gone leaves the work to Windows again.
         if let Some(p) = tools.chosen(t).filter(|p| std::path::Path::new(p).is_file()) {
-            util::run(p, &words, false);
-            return;
+            return util::run(p, &words, false);
         }
     }
-    util::open(target);
+    util::open(target)
+}
+/// Say that something was not opened. Without the rights of an administrator it may only be that somebody has said no
+/// when Windows asked.
+pub fn tell(link: &jobs::Link, opened: bool, name: &str) {
+    if !opened && wins::raised() {
+        link.send(jobs::Msg::NotOpened(name.into()));
+    }
+}
+/// A file without its folders. Of a link only where it leads: the rest may hold a password, as that of a meeting does.
+pub fn named(what: &str) -> &str {
+    match what.split_once(':') {
+        Some((kind, rest)) if kind.len() > 1 && !kind.contains([' ', '\\']) => {
+            let web = ["http", "https"].iter().any(|k| kind.eq_ignore_ascii_case(k));
+            let host = rest.strip_prefix("//").filter(|_| web).and_then(|r| r.split(['/', '?', '#', '\\']).next()).and_then(|h| h.rsplit('@').next());
+            host.filter(|h| !h.is_empty()).unwrap_or(kind)
+        }
+        _ => what.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(what),
+    }
 }
 
 /// Whether an entry of a menu is done at once, without a window or a panel that would want the keyboard.
@@ -55,7 +75,7 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::ResetIcon(_)
             | Act::HideApp(_)
             | Act::CloseApp(_)
-            | Act::EndTask(_)
+            | Act::EndTask(..)
             | Act::EndProcess(_)
             | Act::EndProgram(_)
             | Act::Set(_)
@@ -64,6 +84,12 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::RestartExplorer
             | Act::Keyboard(_)
     )
+}
+
+/// The window of an app that comes after the one in use: the one at the very back, so that clicking again goes through all of them.
+/// The one in use can be at the back itself, when another window was put above it without getting the keyboard.
+fn after(windows: &[isize], active: isize) -> isize {
+    windows.iter().rev().copied().find(|h| *h != active).unwrap_or(active)
 }
 
 impl App {
@@ -94,7 +120,9 @@ impl App {
     /// So many desktops further, but not past the last or the first one.
     pub fn next_desk(&mut self, by: isize) {
         let now = self.st.desks.shown as isize;
-        let to = (now + by).clamp(0, self.st.desks.all.len() as isize - 1);
+        // Nobody may have said yet which ones there are.
+        let last = self.st.desks.all.len().saturating_sub(1) as isize;
+        let to = (now + by).clamp(0, last);
         if to != now {
             self.at_desks(|| desks::go(to - now));
         }
@@ -176,9 +204,8 @@ impl App {
             Act::Jump(exe, args) => {
                 self.expect();
                 self.close(false);
-                util::thread("launch", move || {
-                    util::run(&exe, &args, false);
-                });
+                let link = self.link.clone();
+                util::thread("launch", move || tell(&link, util::run(&exe, &args, false), named(&exe)));
             }
             Act::Document(id, file) => self.open_files(id, vec![file]),
             Act::NewWindow(id) => self.launch(id, false),
@@ -240,7 +267,9 @@ impl App {
             Act::HideApp(id) => {
                 let profile = self.st.profile(&id).cloned();
                 self.set(|c| {
-                    c.bar.hidden_apps.push(id.clone());
+                    if !c.bar.hidden_apps.contains(&id) {
+                        c.bar.hidden_apps.push(id.clone());
+                    }
                     c.bar.profiles.extend(profile.map(|p| (id, p)));
                 });
             }
@@ -256,10 +285,8 @@ impl App {
                     wins::close(h);
                 }
             }
-            Act::EndTask(id) => {
-                let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)).map(|w| w.pid).collect();
-                pids.sort_unstable();
-                pids.dedup();
+            Act::EndTask(id, window) => {
+                let pids = self.st.programs(&id, window);
                 let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
                 if failed > 0 {
                     self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
@@ -276,10 +303,7 @@ impl App {
                 }
                 self.later(Tick::Stats, 200);
             }
-            Act::Window(h) => {
-                self.close(false);
-                wins::activate(h);
-            }
+            Act::Window(h) => self.pick_window(h),
             Act::ShowDesktop => self.show_desktop(),
             Act::Desktop(n) if n == self.st.desks.shown => self.at_desks(desks::task_view),
             Act::Desktop(n) => self.next_desk(n as isize - self.st.desks.shown as isize),
@@ -390,6 +414,10 @@ impl App {
             }
             Act::StashClear => {
                 let gone = self.st.stash.clear();
+                self.forget_pictures(gone);
+            }
+            Act::ClipsClear => {
+                let gone = self.st.stash.clear_those(&self.st.clips);
                 self.forget_pictures(gone);
             }
             Act::TodoDone(i) => {
@@ -520,16 +548,7 @@ impl App {
                 self.dirty |= topic::NET;
             }
             Act::RefreshWifi => self.after(Tick::Rescan, 0),
-            Act::Airplane(on) => {
-                self.st.net.airplane = Some(on);
-                if on {
-                    for x in [&mut self.st.net.wifi, &mut self.st.net.bluetooth] {
-                        *x = x.map(|_| false);
-                    }
-                }
-                self.switch(net::Cmd::Airplane(on));
-                self.dirty |= topic::NET;
-            }
+            Act::Airplane(on) => self.switch(net::Cmd::Airplane(on)),
             Act::Hotspot(on) => {
                 self.st.net.hotspot = Some(on);
                 self.switch(net::Cmd::Hotspot(on));
@@ -619,7 +638,7 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::MuteMicrophones(on));
             }
             Act::MuteApp(exe, on) => {
-                for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
+                for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe.eq_ignore_ascii_case(&exe)) {
                     s.muted = on;
                 }
                 let _ = self.to.audio.send(audio::Cmd::SessionMute(exe, on));
@@ -660,23 +679,24 @@ impl App {
             Act::Terminal(admin) => {
                 self.expect();
                 self.close(false);
+                let link = self.link.clone();
                 util::thread("terminal", move || {
                     // Where Windows has no terminal of its own, there is PowerShell.
                     let own = std::env::var("LOCALAPPDATA").map(|d| d + r"\Microsoft\WindowsApps\wt.exe").ok().filter(|p| std::fs::symlink_metadata(p).is_ok());
-                    util::run(&own.unwrap_or_else(|| util::system(r"WindowsPowerShell\v1.0\powershell.exe")), "", admin);
+                    tell(&link, util::run(&own.unwrap_or_else(|| util::system(r"WindowsPowerShell\v1.0\powershell.exe")), "", admin), tr("Terminal"));
                 });
             }
             Act::Url(u) => {
                 self.expect();
                 self.close(false);
                 let shot = u.starts_with("ms-screenclip:");
-                let tools = self.st.cfg.tools.clone();
+                let (link, tools) = (self.link.clone(), self.st.cfg.tools.clone());
                 util::thread("open", move || {
                     if shot {
                         // Our own panel should not be in the picture.
                         std::thread::sleep(Duration::from_millis(350));
                     }
-                    launch(&tools, &u);
+                    tell(&link, launch(&tools, &u), named(&u));
                 });
             }
             Act::Unlist(p) => {
@@ -687,14 +707,15 @@ impl App {
             Act::Reveal(p) => {
                 self.expect();
                 self.close(false);
-                let tools = self.st.cfg.tools.clone();
+                let (link, tools) = (self.link.clone(), self.st.cfg.tools.clone());
                 // How to select a file is different in every program, so another one shows the folder.
                 util::thread("open", move || {
                     vault::lend(&p);
-                    match std::path::Path::new(&p).parent().and_then(|d| d.to_str()) {
+                    let opened = match std::path::Path::new(&p).parent().and_then(|d| d.to_str()) {
                         Some(d) if tools.chosen(Tool::Files).is_some() => launch(&tools, d),
                         _ => util::reveal(&p),
-                    }
+                    };
+                    tell(&link, opened, named(&p));
                 });
             }
             Act::Copy(t) => {
@@ -809,16 +830,13 @@ impl App {
                 self.poke(id, Poke::Dip);
                 wins::minimize(w[i]);
             }
-            Some(_) => {
-                self.close(false);
+            Some(i) => {
+                self.pick_window(after(w, w[i]));
                 self.poke(id, Poke::Hop(STEP));
-                // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
             }
             None => {
-                self.close(false);
+                self.pick_window(w[0]);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(w[0]);
             }
         }
     }
@@ -878,9 +896,8 @@ impl App {
         let Some(w) = window else {
             return self.launch(id.to_string(), false);
         };
-        self.close(false);
+        self.pick_window(w);
         self.poke(&self.st.icon_of(id, w), Poke::Hop(STEP));
-        wins::activate(w);
     }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();
@@ -899,14 +916,15 @@ impl App {
             smooth_platform::taskbar::give_back(std::time::Duration::from_millis(500));
             self.after(Tick::LaunchRestore, 9000);
         }
-        let profile = self.st.profile(&id).cloned();
+        let (link, name, profile) = (self.link.clone(), self.st.app_name(&id), self.st.profile(&id).cloned());
         util::thread("launch", move || {
-            if let Some(p) = profile {
+            let opened = if let Some(p) = profile {
                 let (program, args) = p.start();
-                util::run(&program, &args, admin);
+                util::run(&program, &args, admin)
             } else {
-                apps::launch(&id, admin);
-            }
+                apps::launch(&id, admin)
+            };
+            tell(&link, opened, &name);
         });
     }
     /// Files were dropped on an app: it opens them.
@@ -978,7 +996,7 @@ impl App {
     /// Remember what was picked for what was typed.
     pub fn chose(&mut self, h: &Hit) {
         if let Some(what) = crate::search::habit(h) {
-            let typed = self.st.draft(Field::Search).to_string();
+            let typed = self.st.query(Field::Search).into_owned();
             self.st.habits.learn(&typed, what, util::now());
             self.unsaved.habits = true;
             self.after(Tick::Save, 500);
@@ -1035,7 +1053,7 @@ impl App {
                         self.todos_changed();
                     }
                     (_, m) => {
-                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
+                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)), all_day: Some(m.is_none()) });
                         self.events_changed();
                         if f == Field::Todo {
                             self.st.day = day;
@@ -1151,5 +1169,27 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{after, named};
+    #[test]
+    fn a_click_goes_to_another_window() {
+        assert_eq!(after(&[1, 2, 3], 1), 3, "the one at the back");
+        assert_eq!(after(&[3, 1, 2], 2), 1, "not the one in use, wherever it is");
+        assert_eq!(after(&[1], 1), 1);
+    }
+    #[test]
+    fn a_link_is_named_without_what_it_may_hide() {
+        assert_eq!(named("https://zoom.example/j/123?pwd=secret"), "zoom.example");
+        assert_eq!(named("https://me:secret@example.com/a"), "example.com");
+        assert_eq!(named("mailto:me@example.com?body=x"), "mailto");
+        assert_eq!(named("someapp://secret"), "someapp", "it need not be a host there");
+        assert_eq!(named("ms-settings:display"), "ms-settings");
+        assert_eq!(named(r"C:\Users\me\a.txt"), "a.txt");
+        assert_eq!((named(r"D:\"), named(r"\\server\share\")), ("D:", "share"));
+        assert_eq!((named("C:/me/a.txt"), named("notepad")), ("a.txt", "notepad"));
     }
 }

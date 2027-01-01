@@ -150,6 +150,7 @@ Stopwatch = Štoparica
 Timer: 1h 30… = Časovnik: 1h 30…
 Delete = Izbriši
 Clear everything = Počisti vse
+Delete what is shown = Izbriši prikazano
 Later = Pozneje
 Not now = Ne zdaj
 Earlier = Prej

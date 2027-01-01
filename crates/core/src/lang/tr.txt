@@ -148,6 +148,7 @@ Stopwatch = Kronometre
 Timer: 1h 30… = Süre: 1 sa 30…
 Delete = Sil
 Clear everything = Tümünü temizle
+Delete what is shown = Gösterilenleri sil
 Later = Daha sonra
 Not now = Şimdi değil
 Earlier = Daha önce

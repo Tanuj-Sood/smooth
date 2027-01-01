@@ -150,6 +150,7 @@ Stopwatch = Stopky
 Timer: 1h 30… = Časovač: 1h 30…
 Delete = Odstrániť
 Clear everything = Vymazať všetko
+Delete what is shown = Odstrániť zobrazené
 Later = Neskôr
 Not now = Teraz nie
 Earlier = Skôr

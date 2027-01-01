@@ -101,7 +101,13 @@ fn plain(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(a) = rest.find('[') {
-        let Some((b, c)) = rest[a..].find("](").and_then(|b| Some((a + b, a + b + rest[a + b..].find(')')?))) else { break };
+        let Some(b) = rest[a + 1..].find("](").map(|b| a + 1 + b) else { break };
+        if let Some(inner) = rest[a + 1..b].rfind('[') {
+            out += &rest[..a + 1 + inner];
+            rest = &rest[a + 1 + inner..];
+            continue;
+        }
+        let Some(c) = rest[b + 2..].find(')').map(|c| b + 2 + c) else { break };
         out += &rest[..a];
         out += &rest[a + 1..b];
         rest = &rest[c + 1..];
@@ -221,5 +227,11 @@ mod tests {
         m.failed = "0.3.1".into();
         assert_eq!(m.begin(Version(0, 2, 0)), Some(News::Failed("0.3.1".into())));
         assert_eq!(m.begin(Version(0, 2, 0)), None);
+    }
+    #[test]
+    fn bracketed_text_before_a_link_is_kept() {
+        assert_eq!(plain("[fix] see [notes](https://example.com)"), "[fix] see notes");
+        assert_eq!(plain("[unclosed [link](https://example.com)"), "[unclosed link");
+        assert_eq!(plain("[](https://example.com)"), "");
     }
 }

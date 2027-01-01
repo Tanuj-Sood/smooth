@@ -12,11 +12,19 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+struct Com(bool);
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 /// Blocks, so call it on its own thread.
 fn ask(kind: &GUID, name: &str, pattern: PCWSTR, suggest: PCWSTR) -> Option<String> {
     unsafe {
         CoUninitialize();
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = Com(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let d: IFileDialog = CoCreateInstance(kind, None, CLSCTX_ALL).ok()?;
         let name = HSTRING::from(name);
         d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: pattern }]).ok()?;
@@ -48,12 +56,15 @@ const LOOKING: u8 = 1;
 const TAKEN: u8 = 2;
 const DROPPED: u8 = 3;
 
-fn under(x: i32, y: i32) -> Color {
+fn under(x: i32, y: i32) -> Option<Color> {
     unsafe {
         let dc = GetDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
         let c = GetPixel(dc, x, y).0;
         ReleaseDC(None, dc);
-        smooth_core::color::rgb((c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff))
+        (c != CLR_INVALID).then(|| smooth_core::color::rgb((c & 0xff) << 16 | (c & 0xff00) | (c >> 16 & 0xff)))
     }
 }
 fn finish(state: u8) -> LRESULT {
@@ -119,10 +130,16 @@ pub fn colour(link: &Link) {
                 break;
             }
             // What is under a resting pointer may change as well.
-            let now = (under(x, y), x, y, state == TAKEN);
-            if last != Some(now) {
-                last = Some(now);
-                link.send(Msg::Picked(last));
+            match under(x, y) {
+                Some(c) => {
+                    let now = (c, x, y, state == TAKEN);
+                    if last != Some(now) {
+                        last = Some(now);
+                        link.send(Msg::Picked(last));
+                    }
+                }
+                None if state == TAKEN => link.send(Msg::Picked(None)),
+                None => {}
             }
             if state == TAKEN {
                 break;

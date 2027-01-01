@@ -1,5 +1,7 @@
 //! Reading and writing the clipboard. Anything a password manager marks as secret is ignored.
 use crate::image::Pixels;
+#[path = "clipboard_read.rs"]
+mod clipboard_read;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -51,6 +53,23 @@ pub fn owner_program() -> Option<String> {
     let h = unsafe { GetClipboardOwner() }.ok()?;
     crate::util::process_path(crate::wins::pid(h))
 }
+/// Wait until nothing has changed for a moment, without opening the clipboard: whoever still works on it would find us in
+/// the way. Two seconds at most.
+pub fn settle() {
+    settled(|| unsafe { GetClipboardSequenceNumber() }, || std::thread::sleep(std::time::Duration::from_millis(50)));
+}
+fn settled(sequence: impl Fn() -> u32, mut rest: impl FnMut()) {
+    let (mut last, mut still) = (sequence(), 0);
+    for _ in 0..40 {
+        rest();
+        let now = sequence();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+        if still == 6 {
+            return;
+        }
+    }
+}
 /// Ask to be told, through `WM_CLIPBOARDUPDATE`, when the clipboard changes.
 pub fn watch(h: isize) {
     unsafe {
@@ -69,7 +88,9 @@ const PNG: PCWSTR = w!("PNG");
 /// # Safety
 /// `g` must be a live handle.
 pub unsafe fn text_in(g: HGLOBAL) -> Option<String> {
-    let b = unsafe { copy(g) }?;
+    text_bytes(&unsafe { copy(g) }?)
+}
+fn text_bytes(b: &[u8]) -> Option<String> {
     let t = crate::util::text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>());
     (!t.trim().is_empty() && t.len() < LONGEST).then_some(t)
 }
@@ -105,19 +126,19 @@ pub fn reader() -> isize {
 /// open, before copying or decoding a potentially large bitmap. Zero is unknown.
 /// Nobody tells twice, so this waits up to two seconds for its turn: not for the thread with the windows.
 pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
-    unsafe {
-        let _open = Open::within(owner, 400)?;
-        let sequence = GetClipboardSequenceNumber();
-        if sequence != 0 && sequence == *last {
-            return None;
-        }
-        if secret() {
-            return None;
-        }
-        let clip = read_open()?;
-        *last = GetClipboardSequenceNumber();
-        Some(clip)
-    }
+    clipboard_read::changed(
+        last,
+        || unsafe { GetClipboardSequenceNumber() },
+        || Open::within(owner, 400),
+        || {
+            if secret() {
+                None
+            } else {
+                read_open()
+            }
+        },
+        Reading::finish,
+    )
 }
 
 fn has(format: u32) -> bool {
@@ -136,22 +157,37 @@ fn from_passwords(url: &[u8]) -> bool {
     url.starts_with(b"https://passwords.google.com/")
 }
 
-fn read_open() -> Option<Clip> {
+/// The clipboard bytes we own. Decoding text or a DIB needs no clipboard access.
+enum Reading {
+    Ready(Clip),
+    Text(Vec<u8>),
+    Dib(Vec<u8>),
+}
+impl Reading {
+    fn finish(self) -> Option<Clip> {
+        match self {
+            Self::Ready(clip) => Some(clip),
+            Self::Text(bytes) => text_bytes(&bytes).map(Clip::Text),
+            Self::Dib(bytes) => dib(&bytes).map(Clip::Image),
+        }
+    }
+}
+fn read_open() -> Option<Reading> {
     unsafe {
         if has(CF_HDROP.0 as u32) {
             let d = HDROP(GetClipboardData(CF_HDROP.0 as u32).ok()?.0);
-            return Some(Clip::Files(dropped(d))).filter(|c| *c != Clip::Files(vec![]));
+            return Some(Clip::Files(dropped(d))).filter(|c| *c != Clip::Files(vec![])).map(Reading::Ready);
         }
         if has(CF_UNICODETEXT.0 as u32) {
-            return text_in(HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0)).map(Clip::Text);
+            return bytes(CF_UNICODETEXT.0 as u32).map(Reading::Text);
         }
         // The usual bitmap knows nothing of transparency.
         let png = RegisterClipboardFormatW(PNG);
         if let Some(b) = has(png).then(|| bytes(png)).flatten().filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
-            return Some(Clip::Png(b));
+            return Some(Reading::Ready(Clip::Png(b)));
         }
         if has(CF_DIB.0 as u32) {
-            return dib(&bytes(CF_DIB.0 as u32)?).map(Clip::Image);
+            return bytes(CF_DIB.0 as u32).map(Reading::Dib);
         }
         None
     }
@@ -286,12 +322,31 @@ fn write_as(owner: isize, c: &Clip, secret: bool) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn it_waits_until_the_clipboard_is_left_alone() {
+        let rests = |changes: &dyn Fn(u32) -> u32| {
+            let n = std::cell::Cell::new(0);
+            settled(|| changes(n.get()), || n.set(n.get() + 1));
+            n.get()
+        };
+        assert_eq!(rests(&|_| 7), 6, "nobody is at it");
+        assert_eq!(rests(&|n| n.min(4)), 10, "from the last change on");
+        assert_eq!(rests(&|n| n), 40, "not forever");
+    }
+    #[test]
     fn pages_with_passwords_are_told_apart() {
         assert!(from_passwords(b"https://passwords.google.com/entry/1?x=2\0"));
         for other in ["https://www.google.com/search?q=passwords.google.com", "https://passwords.google.com.example.com/", "https://example.com/https://passwords.google.com/", ""] {
             assert!(!from_passwords(other.as_bytes()), "{other}");
         }
     }
+    #[test]
+    fn captured_text_keeps_its_existing_rules() {
+        let bytes = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(Reading::Text(bytes("Việt Nam\0discarded")).finish(), Some(Clip::Text("Việt Nam".into())));
+        assert_eq!(Reading::Text(bytes("   \0")).finish(), None);
+        assert_eq!(Reading::Text(bytes(&"a".repeat(LONGEST))).finish(), None);
+    }
+
     #[test]
     fn transparent_pictures_lie_on_white() {
         // Clear, half red (premultiplied), solid blue, above a row of black.

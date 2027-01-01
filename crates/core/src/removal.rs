@@ -149,11 +149,9 @@ impl Entries {
         };
         let mut best: Vec<(usize, &Entry)> = self.0.iter().map(|k| (score(k), &k.entry)).filter(|e| e.0 > 0).collect();
         best.sort_by_key(|e| std::cmp::Reverse(e.0));
-        match best[..] {
-            [] => None,
-            [a, b, ..] if a.0 == b.0 && a.1.command != b.1.command => None,
-            [a, ..] => Some(a.1),
-        }
+        let first = *best.first()?;
+        // All that fit equally well have to agree on what to start.
+        best.iter().take_while(|e| e.0 == first.0).all(|e| e.1.command == first.1.command).then_some(first.1)
     }
 }
 /// What to ask about: the app, or what goes with it if that is known by another name.
@@ -244,6 +242,12 @@ mod tests {
         assert_eq!(found(&l, "Editor", r"D:\Stuff\Editor\e.exe"), Some("Editor"));
         assert_eq!(found(&l, "Twin", r"D:\Twins\twin.exe"), None);
         assert_eq!(found(&l, "Twin B", r"D:\Twins\b.exe"), Some("Twin B"));
+        // Listed twice, the first of them does not outvote the other, whatever the order.
+        let (a, b) = (e("Twin A", "", "", r"D:\Twins\un.exe /a"), e("Twin B", "", "", r"D:\Twins\un.exe /b"));
+        for l in [[&a, &a, &b], [&a, &b, &a], [&b, &a, &a]] {
+            assert_eq!(found(&l.map(Entry::clone), "Twin", r"D:\Twins\twin.exe"), None);
+        }
+        assert_eq!(found(&[a.clone(), a], "Twin", r"D:\Twins\twin.exe"), Some("Twin A"));
         // A part of a name is not the name, and a longer folder is another one.
         assert_eq!(found(&l, "Edit", r"D:\Stuff\Editor2\e.exe"), None);
     }

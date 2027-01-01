@@ -36,16 +36,17 @@ pub fn draw(ui: &mut Ui) {
     let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 26.0).fold(0.0, f32::max) * sorts.len() as f32;
     ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
     top.cut_right(10.0);
-    // What is kept for good stays, so there has to be something else to clear.
-    if st.clips.iter().any(|id| st.stash.get(*id).is_some_and(|i| !i.pinned)) {
+    // What is kept for good stays, so there has to be something else to clear. Next to a single one, large, it would not be clear what goes.
+    if !st.peek && st.clips.iter().any(|id| st.stash.get(*id).is_some_and(|i| !i.pinned)) {
         let b = top.cut_left(TOP);
         top.cut_left(10.0);
         // The shape of the field it stands next to.
         ui.plate(b, 14.0, c.well);
         ui.p.icon(g::DELETE, b, 16.0, c.dim);
-        let clear = tr("Clear everything");
+        let all = st.sort == Sort::All && st.draft(Field::Clips).trim().is_empty();
+        let clear = if all { tr("Clear everything") } else { tr("Delete what is shown") };
         // Without words on it, it says them when pointed at.
-        ui.spot(b, clear, 14.0, Act::StashClear).tip = Some(clear.to_string());
+        ui.spot(b, clear, 14.0, Act::ClipsClear).tip = Some(clear.to_string());
     }
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
@@ -56,7 +57,7 @@ pub fn draw(ui: &mut Ui) {
     let w = ui.p.measure(&n, 11.5, 400) + 4.0;
     ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
     // With something typed, the space belongs to the search.
-    let space = (!st.peek && st.draft(Field::Clips).is_empty()).then(|| (tr("Space"), tr("Enlarge")));
+    let space = (!st.peek && st.query(Field::Clips).is_empty()).then(|| (tr("Space"), tr("Enlarge")));
     for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy"))].into_iter().chain(space).chain([
         ("Ctrl + P", tr("Keep")),
         ("Del", tr("Delete")),
@@ -74,8 +75,9 @@ pub fn draw(ui: &mut Ui) {
     }
 
     if st.clips.is_empty() {
-        if !st.draft(Field::Clips).trim().is_empty() {
-            return ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Clips));
+        let q = st.query(Field::Clips);
+        if !q.trim().is_empty() {
+            return ui.empty(a, g::SEARCH, tr("Nothing found"), &q);
         }
         if !st.cfg.feeds.clipboard {
             ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::STASH, tr("What you copy is not remembered"), tr("You decide that in the settings, under Privacy"));

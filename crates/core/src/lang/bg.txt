@@ -151,6 +151,7 @@ Stopwatch = Хронометър
 Timer: 1h 30… = Таймер: 1ч 30…
 Delete = Изтриване
 Clear everything = Изчистване на всичко
+Delete what is shown = Изтриване на показаното
 Later = По-късно
 Not now = Не сега
 Earlier = По-рано

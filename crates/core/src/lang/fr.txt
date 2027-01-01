@@ -150,6 +150,7 @@ Stopwatch = Chronomètre
 Timer: 1h 30… = 1h 30 min…
 Delete = Supprimer
 Clear everything = Tout effacer
+Delete what is shown = Supprimer ce qui est affiché
 Later = Plus tard
 Not now = Pas maintenant
 Earlier = Plus tôt

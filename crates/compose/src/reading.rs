@@ -6,6 +6,11 @@ use std::borrow::Cow;
 pub fn reads_rtl(s: &str) -> bool {
     s.chars().any(rtl_letter)
 }
+/// The reading direction and whether a leading/trailing alignment must be swapped for the mirrored layout.
+pub(crate) fn text_direction(s: &str, mirrored: bool) -> (bool, bool) {
+    let rtl = reads_rtl(s);
+    (rtl, mirrored != rtl)
+}
 /// The same for a text somebody types: its first letter decides, so that it does not turn around while more is written.
 pub fn starts_rtl(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(rtl_letter)
@@ -111,6 +116,17 @@ mod tests {
         }
         for s in ["", "Settings", "482 913", "-5°", "٣٤", "Привет", "日本語"] {
             assert!(!reads_rtl(s), "{s}");
+        }
+    }
+    #[test]
+    fn text_direction_does_not_depend_on_the_interface_language() {
+        for mirrored in [false, true] {
+            for s in ["שלום עולם!", "مرحبا!", "Smooth שלום (12%)", "Wi-Fi متوقف"] {
+                assert_eq!(text_direction(s, mirrored), (true, !mirrored), "{s}, mirrored={mirrored}");
+            }
+            for s in ["Settings", "482 913", "-5°", "٣٤", "日本語"] {
+                assert_eq!(text_direction(s, mirrored), (false, mirrored), "{s}, mirrored={mirrored}");
+            }
         }
     }
     #[test]

@@ -406,8 +406,8 @@ const LINE: f32 = 20.0;
 const PAIR: f32 = 32.0;
 /// The worst that is about to happen to an account.
 fn trouble(p: &Plan, now: i64) -> Option<String> {
-    let soon = p.windows.iter().filter(|w| w.used < 99.5).filter_map(|w| Some((w.runs_out(now)?, w)));
-    soon.min_by_key(|s| s.0).map(|(s, w)| pair(window_name(w), tr("at this pace runs out in {}").replace("{}", &span(s))))
+    let soon = p.windows.iter().map(|w| w.current(now)).filter(|w| w.used < 99.5).filter_map(|w| Some((w.runs_out(now)?, w)));
+    soon.min_by_key(|s| s.0).map(|(s, w)| pair(window_name(&w), tr("at this pace runs out in {}").replace("{}", &span(s))))
 }
 fn plan_height(p: &Plan, now: i64) -> f32 {
     let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8 + p.balance.is_some() as u8;
@@ -704,6 +704,11 @@ fn preview_player<'a>(st: &'a State, id: &str) -> Option<&'a Player> {
     (matches.next().is_none() && (p.can_prev || p.can_play_pause || p.can_next)).then_some(p)
 }
 
+/// Whether it is this window that plays. Windows only names the program, so of several it is the one with the song in its title.
+fn plays(st: &State, id: &str, w: &Win) -> bool {
+    st.owner.values().filter(|o| *o == id).count() < 2 || st.track.as_ref().is_some_and(|t| smooth_core::tasks::names(&w.title, &t.title))
+}
+
 /// All windows of one app, as live pictures.
 fn app_windows(ui: &mut Ui, id: &str) {
     let st = ui.st;
@@ -726,7 +731,7 @@ fn app_windows(ui: &mut Ui, id: &str) {
             ui.chosen(r, 15.0, 0.18);
         }
         ui.spot(r, &w.title, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
-        preview(ui, w, r, true, player);
+        preview(ui, w, r, true, player.filter(|_| plays(st, id, w)));
     }
 }
 /// The name of a window and what it looks like now. `closes`: with a button for that.
@@ -991,5 +996,14 @@ mod tests {
             source: None,
         });
         assert!(shown(&st).is_empty());
+        // Of several windows only the one that plays has it, also when that one is not shown here.
+        st.owner.insert(2, "Player".into());
+        st.wins.push(Win { hwnd: 2, title: "(3) SONG - Videos".into(), ..st.wins[0].clone() });
+        assert_eq!(shown(&st), [1]);
+        st.away = vec![2];
+        assert_eq!(shown(&st), [1]);
+        st.track.as_mut().unwrap().title = " ".into();
+        st.away.clear();
+        assert_eq!(shown(&st), [1, 2], "nobody knows which one it is");
     }
 }

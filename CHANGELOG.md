@@ -7,7 +7,7 @@ those who use Smooth: what they will notice, in plain words.
 
 ### Added
 
-- Dynamic island (Settings, off by default): the pill at the top centre, always there while the bar hides, showing the time at rest instead of a greeting; with the pill at rest set to Nothing, the top-centre edge calls it back.
+- Dynamic island (Settings, off by default): hidden when idle; hovering the top centre slides it in, never with the taskbar.
 - Wireless mouse battery beside the laptop's, Discord voice pill, custom JSON metric widgets, and unit conversions in search, carried over from the fork's earlier build onto 0.7.1.
 - Design tokens (spacing, type, state layers, focus ring, contrast-checked semantic colours) carried over.
 
@@ -15,6 +15,55 @@ those who use Smooth: what they will notice, in plain words.
 
 - Updates are manual only: looking reports a new version, nothing is downloaded or installed.
 - A full-screen game that exists, even minimised, keeps native Alt+Tab and is left alone; the keyboard hook stops while it is in front. Launching Muse steps Smooth aside briefly, as before.
+
+## 0.7.2
+
+Only repairs this time, more than 160 of them, and most were sent in by you.
+
+### Windows and the bar
+
+- A window you choose on the bar or in Alt+Tab comes to the front for certain. Sometimes only its button lit up, and it stayed behind
+  the others.
+- The bar stays on the desktop when a full-screen window is open behind it, and comes back to its place after the PC was locked.
+- Windows and icons that were missing on the bar are found: windows without a title, windows that appear late, and apps that get
+  their name a moment after they start.
+- Maximized windows with a title bar of their own keep their distance to the bar, and no gap is left at the edge.
+- Clicking an app goes through all of its windows. It could get stuck at the one in use, so that a minimized one never came back.
+- "End task" ends only the program whose icon was clicked.
+- An idle bar is idle on Windows 10 too. Some animations never came to rest there and kept the processor busy.
+- Smooth waits for the graphics when Windows starts, and recovers when the graphics card is reset, where it used to close or stay empty.
+- It no longer stands still while Explorer is busy.
+
+### Start, search and keys
+
+- Start opens over a game and no longer opens twice or shuts at once when another program replays the Windows key.
+- Programs started from Smooth run without the rights of an administrator when Smooth has them, and see variables you changed in
+  Windows since.
+- The calculator keeps small differences between large numbers, and no longer takes a subtraction for a date.
+- Timers and appointments are understood in more ways of saying the time, in German, Croatian, Spanish, Catalan, Portuguese, Arabic,
+  Thai, Bengali, Hindi and Chinese.
+- Search works while Chinese, Japanese or Korean is being typed.
+
+### Sound, screen and devices
+
+- The volume of Store apps, and of apps that play on another output, can be changed.
+- Brightness works on laptops whose panel calls itself external, and shows only what the monitor really took.
+- VPNs from the phone book of Windows are listed, Wi-Fi shows its name next to a VPN, and the airplane mode switch is the one of Windows.
+- A headset appears once, with the battery of the weaker earbud.
+
+### Pill, clipboard and notification area
+
+- Reminders of appointments come on time.
+- Notifications stay while the pointer is on them, and the icons of their apps are found more often.
+- A private key next to a certificate, and an address with a password in it, are not kept in the clipboard list.
+- Damaged settings are kept when a backup of them cannot be made.
+- Searching the clipboard takes a third of the time.
+- Icons in the notification area no longer vanish when a program replaces them, and several of one program can be pinned.
+
+### Updates and languages
+
+- If handing over to a new version fails, the old one is put back.
+- Better wording in Arabic, Portuguese, Russian and Vietnamese.
 
 ## 0.7.1
 

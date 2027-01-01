@@ -144,6 +144,7 @@ Stopwatch = स्टॉपवॉच
 Timer: 1h 30… = टाइमर: 1घं 30…
 Delete = हटाएँ
 Clear everything = सब साफ़ करें
+Delete what is shown = जो दिख रहा है उसे हटाएँ
 Later = बाद में
 Not now = अभी नहीं
 Earlier = पहले के

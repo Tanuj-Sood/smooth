@@ -20,13 +20,15 @@ pub fn stamp(db: &Path) -> Option<(u64, SystemTime)> {
 }
 
 /// Since version 2 a session says itself how it goes. `?1` is now, in thousandths of a second. Whoever crashes says nothing any more, so
-/// a run has to have been heard of within half a day.
+/// a run has to have been heard of within half a day. A question holds up its session, so only the last message can have an open one. The
+/// others stay unread: what tools gave back can be many megabytes.
 const SESSIONS: &str = "
 s AS (SELECT *, COALESCE(time_busy > COALESCE(time_idle, 0), 0) AND time_updated > ?1 - 43200000 AS busy FROM session_v2
   WHERE time_updated > ?1 - 172800000 AND time_archived IS NULL)
 SELECT id, title, directory, parent_id, time_busy,
   CASE WHEN busy THEN 'running' WHEN idle_outcome = 'succeeded' THEN 'completed' WHEN idle_outcome = 'failed' THEN 'failed' END,
-  CASE WHEN busy AND EXISTS (SELECT 1 FROM session_part p WHERE p.session_id = s.id AND p.type = 'tool'
+  CASE WHEN busy AND EXISTS (SELECT 1 FROM session_part p WHERE p.type = 'tool'
+    AND p.message_id = (SELECT m.id FROM session_message m WHERE m.session_id = s.id AND m.type = 'assistant' ORDER BY m.seq DESC LIMIT 1)
     AND json_extract(p.data, '$.name') = 'question' AND json_extract(p.data, '$.state.status') = 'running') THEN 'user_input' END
 FROM s";
 /// Before that only its last message tells. One that ends with the use of a tool is followed by another. After half an hour without a word
@@ -91,20 +93,27 @@ mod tests {
             s("done", "NULL", 9, &(NOW - 5).to_string(), "succeeded", 5),
             s("works", "NULL", 5, &(NOW - 9).to_string(), "succeeded", 5),
             s("asks", "NULL", 5, "NULL", "", 5),
+            s("went on", "NULL", 5, "NULL", "", 5),
             s("crashed", "NULL", 5, "NULL", "", 800 * MINUTE),
             s("stopped", "NULL", 9, &(NOW - 5).to_string(), "interrupted", 5),
             s("helper", "'works'", 5, "NULL", "", 5),
             s("old", "NULL", 5, "NULL", "", 3000 * MINUTE),
         ];
+        // The question of an earlier message is over, whatever it says.
+        let messages = [("m1", "asks", "assistant", 1), ("m2", "works", "assistant", 1), ("m3", "went on", "assistant", 1), ("m4", "went on", "assistant", 2)];
+        let messages = messages.map(|(id, of, kind, seq)| format!("('{id}', '{of}', '{kind}', {seq})"));
         let part = |of: &str, status: &str| format!("('{of}', 'tool', '{{\"name\":\"question\",\"state\":{{\"status\":\"{status}\"}}}}')");
         let tables = format!(
             "session_v2(id, title, directory, parent_id, time_busy, time_idle, idle_outcome, time_updated, time_archived) AS (VALUES {}),
-             session_part(session_id, type, data) AS (VALUES {}, {}),",
+             session_message(id, session_id, type, seq) AS (VALUES {}),
+             session_part(message_id, type, data) AS (VALUES {}, {}, {}),",
             sessions.join(","),
-            part("asks", "running"),
-            part("works", "completed")
+            messages.join(","),
+            part("m1", "running"),
+            part("m2", "completed"),
+            part("m3", "running")
         );
-        let want = [("done", Phase::Done), ("works", Phase::Working), ("asks", Phase::Question), ("crashed", Phase::Idle), ("stopped", Phase::Idle)];
+        let want = [("done", Phase::Done), ("works", Phase::Working), ("asks", Phase::Question), ("went on", Phase::Working), ("crashed", Phase::Idle), ("stopped", Phase::Idle)];
         assert_eq!(phases(&tables), want.map(|(id, p)| (id.to_string(), id.to_string(), p)));
     }
     #[test]

@@ -149,6 +149,7 @@ Stopwatch = Секундомер
 Timer: 1h 30… = 1сағ 30…
 Delete = Жою
 Clear everything = Бәрін тазалау
+Delete what is shown = Көрсетілгенді жою
 Later = Кейін
 Not now = Қазір емес
 Earlier = Бұрынырақ

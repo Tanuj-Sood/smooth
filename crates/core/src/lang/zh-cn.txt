@@ -147,6 +147,7 @@ Stopwatch = 秒表
 Timer: 1h 30… = 计时 1小时30分
 Delete = 删除
 Clear everything = 全部清除
+Delete what is shown = 删除显示的内容
 Later = 下一页
 Not now = 暂不
 Earlier = 上一页

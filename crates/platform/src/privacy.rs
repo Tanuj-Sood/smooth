@@ -130,7 +130,11 @@ impl Drop for Eyes {
 /// Reports now and on every change - sleeps in between.
 pub fn watch(post: Post<InUse>) {
     crate::util::thread("privacy", move || unsafe {
-        let (Ok(cam), Ok(mic)) = (CreateEventW(None, false, false, None), CreateEventW(None, false, false, None)) else { return };
+        let Ok(cam) = CreateEventW(None, false, false, None) else { return };
+        let Ok(mic) = CreateEventW(None, false, false, None) else {
+            let _ = CloseHandle(cam);
+            return;
+        };
         // Not every version of Windows writes down who uses the microphone or a camera, so we ask those who know.
         let mut ears = Ears::new(move || drop(SetEvent(mic))).ok();
         let eyes = Eyes::new(move || drop(SetEvent(cam))).ok();
@@ -144,7 +148,7 @@ pub fn watch(post: Post<InUse>) {
         loop {
             if seen {
                 if listed && RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(cam), true).is_err() {
-                    return;
+                    break;
                 }
                 now.camera = eyes.as_ref().map_or_else(|| using("webcam"), Eyes::watching);
             }
@@ -161,11 +165,18 @@ pub fn watch(post: Post<InUse>) {
             }
             let woke = WaitForMultipleObjects(&[cam, mic], false, INFINITE);
             if woke == WAIT_FAILED {
-                return;
+                break;
             }
             seen = woke == WAIT_OBJECT_0;
             heard = !seen;
         }
+        drop(ears);
+        drop(eyes);
+        if listed {
+            let _ = RegCloseKey(k);
+        }
+        let _ = CloseHandle(cam);
+        let _ = CloseHandle(mic);
     });
 }
 

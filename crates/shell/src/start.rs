@@ -36,6 +36,12 @@ impl Theirs {
     pub fn closed(&mut self) {
         self.went = self.came.take().map(|t| (Instant::now(), t.elapsed()));
     }
+    /// Another panel is about to open. In the place of our Start it ends it, just as closing it does.
+    pub fn replaced(&mut self, open: Option<&What>, by: &What) {
+        if open == Some(&What::Start) && *by != What::Start {
+            self.closed();
+        }
+    }
     /// How long ours had been open when theirs came.
     fn ours(&self) -> Option<Duration> {
         self.came.map(|t| t.elapsed()).or(self.went.filter(|w| w.0.elapsed() < JUST_NOW).map(|w| w.1))
@@ -77,6 +83,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Quick;
 
     #[test]
     fn the_key_opens_ours_and_closes_it_again() {
@@ -92,5 +99,21 @@ mod tests {
         assert!(meant_to_close(t.ours()));
         t.went = Instant::now().checked_sub(JUST_NOW).map(|w| (w, Duration::from_secs(3)));
         assert!(!meant_to_close(t.ours()), "closed for another reason");
+    }
+    #[test]
+    fn the_key_opens_ours_after_another_panel_took_its_place() {
+        let long_ago = || Instant::now().checked_sub(Duration::from_secs(3));
+        let mut t = Theirs { came: long_ago(), ..Default::default() };
+        t.replaced(Some(&What::Start), &What::Start);
+        assert!(meant_to_close(t.ours()), "still the same Start");
+        // From Start to the quick settings, and back to the game.
+        t.replaced(Some(&What::Start), &What::Quick(Quick::Main));
+        assert!(t.came.is_none());
+        t.went = t.went.and_then(|w| w.0.checked_sub(JUST_NOW).map(|at| (at, w.1)));
+        assert!(!meant_to_close(t.ours()));
+        // What was open was no Start, so nothing of it ends.
+        t.came = long_ago();
+        t.replaced(Some(&What::Home), &What::Quick(Quick::Main));
+        assert!(t.came.is_some());
     }
 }

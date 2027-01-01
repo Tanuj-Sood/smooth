@@ -1,4 +1,5 @@
 //! The languages of the keyboard: what each is called in two letters, and which one comes next.
+use std::time::{Duration, Instant};
 
 /// One the user can choose, as Windows lists them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -71,6 +72,49 @@ pub fn next(ids: &[isize], now: isize, by: i32) -> Option<isize> {
     ids.get(to).copied().filter(|i| *i != now)
 }
 
+/// Decides whether a layout change belongs in the pill. Windows can apply a newly activated window's own
+/// layout moments after activation, so two looks at that window can report different ids with no user action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notice {
+    window: isize,
+    switched: Option<Instant>,
+    asked: bool,
+}
+impl Notice {
+    const SETTLE: Duration = Duration::from_millis(600);
+
+    /// Another window came to the front.
+    pub fn foreground(&mut self, window: isize, now: Instant) {
+        if window != 0 && window != self.window {
+            self.window = window;
+            self.switched = Some(now);
+            self.asked = false;
+        }
+    }
+    /// The user pressed a layout shortcut or picked a layout on the bar.
+    pub fn ask(&mut self) {
+        self.asked = true;
+    }
+    /// Whether this reading is a change worth announcing in the pill.
+    pub fn show(&mut self, was_window: isize, was_id: isize, now_window: isize, now_id: isize, now: Instant) -> bool {
+        if now_window != 0 && now_window != self.window {
+            self.window = now_window;
+            self.switched = Some(now);
+            self.asked = false;
+            return false;
+        }
+        if was_id == 0 || was_id == now_id || was_window != now_window {
+            return false;
+        }
+        if self.asked {
+            self.asked = false;
+            self.switched = None;
+            return true;
+        }
+        self.switched.is_none_or(|t| now.saturating_duration_since(t) >= Self::SETTLE)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +158,45 @@ mod tests {
         let all = [10, 20, 30];
         assert_eq!((next(&all, 30, 1), next(&all, 10, -1), next(&all, 20, 1)), (Some(10), Some(30), Some(30)));
         assert_eq!((next(&all, 99, 1), next(&[10], 10, 1), next(&[], 10, 1)), (Some(20), None, None));
+    }
+    #[test]
+    fn automatic_switch_after_focus_change_stays_quiet() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut n = Notice::default();
+        n.foreground(1, t);
+        assert!(!n.show(0, 0, 1, 10, at(60)), "first look");
+        n.foreground(2, at(1000));
+        assert!(!n.show(1, 10, 2, 10, at(1060)), "stale layout right after focus change");
+        assert!(!n.show(2, 10, 2, 20, at(1240)), "delayed per-window layout must not show the pill");
+        assert!(n.show(2, 20, 2, 10, at(2000)), "later change in the same window shows");
+    }
+    #[test]
+    fn user_layout_change_right_after_focus_still_shows() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut n = Notice::default();
+        n.foreground(2, t);
+        n.ask();
+        assert!(!n.show(1, 10, 2, 10, at(60)));
+        assert!(n.show(2, 10, 2, 20, at(120)));
+        // A second unsolicited change right after is still suppressed during the settle window.
+        n.foreground(3, at(200));
+        assert!(!n.show(2, 20, 3, 20, at(260)));
+        assert!(!n.show(3, 20, 3, 10, at(440)));
+    }
+    #[test]
+    fn repeated_foreground_on_same_window_keeps_pending_ask() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut n = Notice::default();
+        n.foreground(2, t);
+        assert!(!n.show(0, 0, 2, 10, at(60)));
+        n.ask();
+        n.foreground(2, at(100));
+        assert!(n.show(2, 10, 2, 20, at(150)));
+        // Ignored when no foreground window is reported.
+        n.foreground(0, at(200));
+        assert!(n.show(2, 20, 2, 10, at(250)));
     }
 }

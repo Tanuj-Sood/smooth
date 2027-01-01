@@ -149,6 +149,7 @@ Stopwatch = Sekuntikello
 Timer: 1h 30… = Ajastin: 1t 30…
 Delete = Poista
 Clear everything = Tyhjennä kaikki
+Delete what is shown = Poista näkyvät
 Later = Myöhemmin
 Not now = Ei nyt
 Earlier = Aiemmin

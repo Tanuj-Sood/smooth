@@ -203,6 +203,8 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
+    /// Text that glides together with its icon.
+    Label(String, u16, Color),
     /// The mark of Start.
     Mark,
     /// The same as four plain squares.
@@ -220,6 +222,7 @@ impl PartialEq for Drawn {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+            (Drawn::Label(a, aw, ac), Drawn::Label(b, bw, bc)) => a == b && aw == bw && ac == bc,
             (Drawn::Mark, Drawn::Mark) | (Drawn::Squares, Drawn::Squares) => true,
             _ => false,
         }
@@ -559,16 +562,31 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Who a notification is from: their picture with the app in the corner, or just the app.
     pub fn sender(&self, n: &smooth_platform::notify::Note, r: Rect) {
-        let app = if n.aumid.is_empty() { IconRef::Glyph(g::BELL) } else { IconRef::App(self.st.sender(n)) };
+        let draw = |r: Rect| {
+            if !self.p.sees(r) {
+                return;
+            }
+            if n.aumid.is_empty() {
+                return self.p.icon(g::BELL, r, r.h * 0.56, self.c.text);
+            }
+            let k = self.st.sender(n);
+            match self.st.app_icon(&k) {
+                Some(b) => self.p.image_fit(&b, r, 1.0),
+                None => {
+                    let name = if n.app.is_empty() { self.st.app_name(&k) } else { n.app.clone() };
+                    letter(self.p, &self.c, &name, r)
+                }
+            }
+        };
         match n.face.as_ref().filter(|_| self.p.sees(r)).and_then(|f| Some((self.st.icon(&format!("{}{}", crate::icons::FACE, f.path))?, f.round))) {
             Some((b, round)) => {
                 self.p.image(&b, r, if round { r.h / 2.0 } else { r.h * 0.26 }, 1.0);
                 if !n.aumid.is_empty() {
                     let s = (r.h * 0.5).round();
-                    self.picture(&app, rect(r.right() - s + 3.0, r.bottom() - s + 3.0, s, s));
+                    draw(rect(r.right() - s + 3.0, r.bottom() - s + 3.0, s, s));
                 }
             }
-            None => self.picture(&app, r),
+            None => draw(r),
         }
     }
     pub fn empty(&self, r: Rect, glyph: char, title: &str, sub: &str) {
@@ -601,6 +619,7 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Label(text, weight, color) => p.text(text, r, Ui::style(12.5, *weight, *color, Align::Left)),
         // Four drops around a point, or four squares; the same in every language.
         Drawn::Mark | Drawn::Squares => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
@@ -647,7 +666,7 @@ pub mod tests {
 
     /// Draws views out of sight, to see what they record.
     pub struct Easel {
-        gfx: Rc<smooth_compose::Gfx>,
+        pub gfx: Rc<smooth_compose::Gfx>,
         _queue: DispatcherQueueController,
     }
     impl Easel {

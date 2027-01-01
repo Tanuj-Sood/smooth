@@ -147,6 +147,7 @@ Stopwatch = স্টপওয়াচ
 Timer: 1h 30… = 1ঘ 30…
 Delete = মুছে ফেলো
 Clear everything = সব মুছে ফেলো
+Delete what is shown = যা দেখা যাচ্ছে তা মুছে ফেলো
 Later = পরে
 Not now = এখন নয়
 Earlier = আগে

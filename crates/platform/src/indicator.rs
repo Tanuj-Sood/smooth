@@ -177,7 +177,9 @@ fn listen(on: bool) {
     unsafe {
         let mut pid = 0;
         if on {
-            GetWindowThreadProcessId(FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default(), Some(&mut pid));
+            if let Some(&bar) = crate::taskbar::explorer_bars().first() {
+                GetWindowThreadProcessId(bar, Some(&mut pid));
+            }
         }
         if HOOK.get().map_or(0, |h| h.1) == pid {
             return;

@@ -145,6 +145,7 @@ Stopwatch = Stopper
 Timer: 1h 30… = Időzítő: 1h 30…
 Delete = Törlés
 Clear everything = Minden törlése
+Delete what is shown = A láthatók törlése
 Later = Később
 Not now = Most nem
 Earlier = Korábban

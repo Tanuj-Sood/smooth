@@ -9,7 +9,7 @@ use smooth_core::i18n::tr;
 use smooth_core::ics::{self, Event};
 use smooth_core::lyrics::{self, Song};
 use smooth_core::removal::Remove;
-use smooth_core::stash::{is_shot, read_text, Picture, StashKind};
+use smooth_core::stash::{is_shot, picture_sum, read_text, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
@@ -215,7 +215,13 @@ pub fn clips(link: &Link) -> Sender<()> {
                 continue;
             }
             // Asked first: the program may be gone once its picture has been read.
-            let from = os::clipboard::owner_program().unwrap_or_default();
+            let mut from = os::clipboard::owner_program().unwrap_or_default();
+            // The Snipping Tool gives up saving its file when somebody opens the clipboard before it is done.
+            if is_shot(&from, os::keys::since_snip()) {
+                os::clipboard::settle();
+                // Something else may have been copied meanwhile.
+                from = os::clipboard::owner_program().unwrap_or(from);
+            }
             let shot = || is_shot(&from, os::keys::since_snip());
             let plain = |kind| Some(Copied { kind, picture: None, small: None });
             let c = os::clipboard::read_changed(reader, &mut sequence).and_then(|c| match c {
@@ -250,7 +256,7 @@ pub const BIG: u32 = 720;
 fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
     let dir = data_dir().join("stash");
     // The same picture gets the same name, so copying it twice keeps it once.
-    let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
+    let sum = picture_sum(p.w, p.h, &p.bgra);
     let own = dir.join(format!("{sum:016x}"));
     // Versions before 0.4 had no folders.
     let old = own.with_extension("png");
@@ -502,12 +508,15 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
         let dir = data_dir().join("calendars");
         let _ = std::fs::create_dir_all(&dir);
         let mut all = vec![];
+        let mut keep = std::collections::HashSet::new();
         for u in &urls {
             let local = std::path::Path::new(u).is_file();
-            let copy = dir.join(format!("{:016x}.ics", hash(u)));
+            let name = format!("{:016x}.ics", hash(u));
+            let copy = dir.join(&name);
             let text = if local {
                 ics::read_file(std::path::Path::new(u), LARGEST).unwrap_or_default()
             } else {
+                keep.insert(name);
                 match os::web::get_up_to(u, LARGEST) {
                     Ok(t) if ics::whole(&t) => {
                         let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
@@ -517,6 +526,13 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
                 }
             };
             all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
+        }
+        // Remove cached copies of calendars that were removed from settings.
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".ics") && !keep.contains(&name) {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
         all.sort_by_key(|e| e.start);
         link.send(Msg::Events(turn, all));
@@ -675,10 +691,10 @@ struct Page {
 /// A page, asked for at most every five minutes.
 fn fetched(url: &str) -> String {
     static KEPT: Mutex<Vec<Page>> = Mutex::new(vec![]);
-    kept(&KEPT, url, || os::web::get(url).unwrap_or_default())
+    kept(&KEPT, url, || os::web::get(url).ok())
 }
 /// Nobody waits for a page that somebody else is fetching: a server may take very long, and the other limits have nothing to do with it.
-fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> String {
+fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> Option<String>) -> String {
     {
         let mut pages = pages.lock().unwrap();
         match pages.iter_mut().find(|p| p.url == url) {
@@ -687,11 +703,20 @@ fn kept(pages: &Mutex<Vec<Page>>, url: &str, get: impl FnOnce() -> String) -> St
             None => pages.push(Page { url: url.into(), text: String::new(), at: None }),
         }
     }
-    let text = get();
-    if let Some(p) = pages.lock().unwrap().iter_mut().find(|p| p.url == url) {
-        (p.text, p.at) = (text.clone(), Some(Instant::now()));
+    let got = get();
+    let mut pages = pages.lock().unwrap();
+    match got {
+        Some(text) => {
+            if let Some(p) = pages.iter_mut().find(|p| p.url == url) {
+                (p.text, p.at) = (text.clone(), Some(Instant::now()));
+            }
+            text
+        }
+        None => {
+            pages.retain(|p| p.url != url);
+            String::new()
+        }
     }
-    text
 }
 type Dated = (std::time::SystemTime, PathBuf);
 fn orca_file() -> Option<Dated> {
@@ -744,17 +769,7 @@ fn codex_home() -> Option<PathBuf> {
 }
 fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
-    // Year, month, day: the newest folders are the last ones by name.
-    let newest = |p: &PathBuf| {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        v.sort();
-        v.reverse();
-        v
-    };
-    let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
-    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(12);
+    let files = usage::codex_files(&root);
     // Nothing has to be read again while none of them has grown.
     type Seen = (Option<i64>, Vec<(PathBuf, u64)>);
     static KEPT: Mutex<Option<(Seen, Option<Plan>)>> = Mutex::new(None);
@@ -879,6 +894,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_finds_a_resumed_session_in_an_old_folder() {
+        use std::fs::{create_dir, create_dir_all, File};
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("smooth-codex-{}-{now}", std::process::id()));
+        create_dir(&root).unwrap();
+        let session = |day: &str, at: u64| {
+            let dir = root.join(day);
+            create_dir_all(&dir).unwrap();
+            let mut file = File::options().create(true).append(true).open(dir.join("rollout-test.jsonl")).unwrap();
+            writeln!(file, r#"{{"timestamp":{at},"payload":{{"rate_limits":{{"primary":{{"used_percent":25}}}}}}}}"#).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(at)).unwrap();
+        };
+        // The twelve newest files already fill the reader's budget.
+        for day in 1..=12 {
+            session(&format!("2026/03/{day:02}"), 100 + day);
+        }
+        session("2025/01/01", 50);
+        let before = codex(root.clone(), None);
+        session("2025/01/01", 200);
+        session("backup/01/01", 300);
+        let files = usage::codex_files(&root);
+        let after = codex(root.clone(), None);
+        let switched = codex(root.clone(), Some(200));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(before.unwrap().seen, 112);
+        assert_eq!(files.len(), 12);
+        assert_eq!(files[0].0, 200);
+        assert_eq!(after.unwrap().seen, 200);
+        assert!(switched.is_none());
+    }
+
+    #[test]
     fn claude_app_file_finds_msix_and_picks_newest() {
         let base = std::env::temp_dir().join(format!("smooth-claude-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -918,9 +968,9 @@ mod tests {
         let pages = Mutex::new(vec![]);
         kept(&pages, "slow", || {
             // While this one is still on its way.
-            assert_eq!(kept(&pages, "quick", || "b".into()), "b");
+            assert_eq!(kept(&pages, "quick", || Some("b".into())), "b");
             assert_eq!(kept(&pages, "slow", || unreachable!("asked for twice")), "");
-            "a".into()
+            Some("a".into())
         });
         for (url, text) in [("slow", "a"), ("quick", "b")] {
             assert_eq!(kept(&pages, url, || unreachable!("asked for again too soon")), text);
@@ -929,7 +979,7 @@ mod tests {
         pages.lock().unwrap()[0].at = Instant::now().checked_sub(std::time::Duration::from_secs(300));
         let text = kept(&pages, "slow", || {
             assert_eq!(kept(&pages, "slow", || unreachable!("asked for twice")), "a");
-            "c".into()
+            Some("c".into())
         });
         assert_eq!(text, "c");
     }

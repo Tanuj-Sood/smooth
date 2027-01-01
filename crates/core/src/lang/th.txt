@@ -149,6 +149,7 @@ Stopwatch = นาฬิกาจับเวลา
 Timer: 1h 30… = จับเวลา: 1 ชม. 30…
 Delete = ลบ
 Clear everything = ล้างทั้งหมด
+Delete what is shown = ลบรายการที่แสดง
 Later = ถัดไป
 Not now = ยังไม่ใช่ตอนนี้
 Earlier = ก่อนหน้า

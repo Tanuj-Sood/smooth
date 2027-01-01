@@ -18,6 +18,7 @@ use smooth_core::finger::{self, Finger, Lift, Step, Under};
 use smooth_core::i18n::{plural, tr};
 use smooth_core::layout::{drop_at, drop_index, move_item, Item, Seat};
 use smooth_core::start::{Drag, Target, Tile};
+use smooth_core::tasks::pointer_moved;
 use smooth_core::{rect, Rect};
 use smooth_platform::{apps, audio, clipboard, keys, util, wins};
 use std::sync::atomic::Ordering::Relaxed;
@@ -380,7 +381,7 @@ impl App {
         let Some((win, to)) = self.shown.cargo.take().and_then(|c| Some((c.win, c.to?))) else { return };
         if wins::move_to(win, &to) {
             if !self.run.hands_off {
-                wins::front(win);
+                self.check_activation(wins::front(win));
             }
             self.after(Tick::Windows, 200);
         } else {
@@ -596,9 +597,10 @@ impl App {
                     }
                 }
                 Some(Reach::Window(w)) => {
-                    self.close(false);
-                    if !self.run.hands_off {
-                        wins::activate(w);
+                    if self.run.hands_off {
+                        self.close(false);
+                    } else {
+                        self.pick_window(w);
                     }
                 }
                 None => {}
@@ -627,7 +629,7 @@ impl App {
         }
         if let Some(t) = s.tip.filter(|t| !t.is_empty()) {
             // One inside it leaves it open, or nobody could reach its buttons.
-            if self.soft && slot != Slot::Pop {
+            if self.soft && !self.shown.panel.as_ref().is_some_and(|p| p.monitor == mon && inside(slot, own)) {
                 self.close(false);
             }
             self.shown.tip = Some(Panel { what: What::Tip(t), monitor: mon, from: r });
@@ -668,7 +670,7 @@ impl App {
             }
         }
         if beside(self.panel(), hit) {
-            self.end_switch(true);
+            self.cancel_switch();
             win::capture(Some(h));
             self.grab = Grab::Beside;
             return;
@@ -932,8 +934,8 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Slide::App(exe) => {
-                for x in self.st.sound.sessions.iter_mut().filter(|x| x.exe == *exe) {
-                    (x.volume, x.muted) = (v, false);
+                for x in self.st.sound.sessions.iter_mut().filter(|x| x.exe.eq_ignore_ascii_case(exe)) {
+                    (x.volume, x.muted) = (v, v <= 0.001);
                 }
                 let _ = self.to.audio.send(audio::Cmd::Session(exe.clone(), v));
                 self.dirty |= topic::SOUND;
@@ -1214,9 +1216,8 @@ impl App {
         // An app that is not in use comes forward with the window used last.
         let to = smooth_core::tasks::beside(&row, now, steps > 0).unwrap_or(all[0]);
         if to != now {
-            self.close(false);
             self.flipped = Some((to, Instant::now()));
-            wins::activate(to);
+            self.pick_window(to);
         }
     }
     /// Where a slider stands, if the wheel may turn it.
@@ -1224,7 +1225,7 @@ impl App {
         match s {
             Slide::Volume => Some(self.st.sound.volume),
             Slide::Brightness(m) => self.st.screens.iter().find(|x| x.monitor == *m).map(|x| x.level),
-            Slide::App(exe) => self.st.sound.sessions.iter().find(|x| x.exe == *exe).map(|x| x.volume),
+            Slide::App(exe) => self.st.sound.sessions.iter().find(|x| x.exe.eq_ignore_ascii_case(exe)).map(|x| x.volume),
             _ => None,
         }
     }
@@ -1276,15 +1277,20 @@ impl App {
         self.st.field.and_then(|f| self.st.drafts.get(&f)).is_some_and(TextBox::composing)
     }
     fn cancel_ime(&mut self) {
+        let mut cleared = None;
         if let Some(f) = self.st.field {
             if let Some(t) = self.st.drafts.get_mut(&f) {
                 if t.preedit.take().is_some() {
                     self.dirty |= topic::EDIT;
+                    cleared = Some(f);
                 }
             }
         }
         if let Some((n, _)) = self.front() {
             win::cancel_ime(self.screens[n].input);
+        }
+        if let Some(f) = cleared.filter(|f| live_field(*f)) {
+            self.edited(f);
         }
     }
     pub fn set_field(&mut self, f: Option<Field>) {
@@ -1367,12 +1373,20 @@ impl App {
         self.show_focus(None);
         match ime {
             win::Ime::Preedit(s, cursor) => {
-                self.st.drafts.entry(f).or_default().set_preedit(&s, cursor);
+                let t = self.st.drafts.entry(f).or_default();
+                let before = live_field(f).then(|| t.display_text());
+                t.set_preedit(&s, cursor);
+                let changed = before.is_some_and(|b| b != t.display_text());
                 self.dirty |= topic::EDIT;
+                if changed {
+                    self.edited(f);
+                }
             }
             win::Ime::Commit(s) => {
-                let changed = !s.is_empty();
-                self.st.drafts.entry(f).or_default().commit_preedit(&s);
+                let t = self.st.drafts.entry(f).or_default();
+                let had_preedit = t.composing();
+                let changed = !s.is_empty() || (had_preedit && live_field(f));
+                t.commit_preedit(&s);
                 self.dirty |= topic::EDIT;
                 if changed {
                     self.edited(f);
@@ -1382,6 +1396,9 @@ impl App {
                 if let Some(t) = self.st.drafts.get_mut(&f) {
                     if t.preedit.take().is_some() {
                         self.dirty |= topic::EDIT;
+                        if live_field(f) {
+                            self.edited(f);
+                        }
                     }
                 }
             }
@@ -1415,7 +1432,8 @@ impl App {
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
-                (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                let q = self.st.query(f).into_owned();
+                (self.st.results, self.st.selected) = (crate::search::results(&self.st, &q), 0);
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
@@ -1448,7 +1466,7 @@ impl App {
         }
         let menu = self.shown.menu.is_some();
         let letters = self.shown.menu.as_ref().is_some_and(|m| m.what == What::Menu(Menu::Letters));
-        let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
+        let searching = self.panel() == Some(&What::Start) && !self.st.query(Field::Search).trim().is_empty();
         match k {
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if ctrl && !menu && self.move_tile(k) => return,
             VK_ESCAPE if menu => return self.leave_menu(),
@@ -1462,7 +1480,7 @@ impl App {
             VK_ESCAPE if self.st.peek && self.panel() == Some(&What::Clips) => return self.peek(),
             VK_ESCAPE => {
                 match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find) => {
+                    Some(f) if !self.st.query(f).is_empty() && live_field(f) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
@@ -1790,7 +1808,7 @@ impl App {
             }
         };
         match k {
-            Key::Language => self.look_at_keyboard(),
+            Key::Language => self.language_key(),
             Key::Win => toggle(self, What::Start, true),
             Key::System => {
                 let here = self.here();
@@ -1860,10 +1878,10 @@ impl App {
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
-                let to = self.st.switch.get(self.st.selected).copied();
-                self.end_switch(to.is_none());
-                if let Some(h) = to {
-                    wins::activate(h);
+                if let Some(&h) = self.st.switch.get(self.st.selected) {
+                    self.pick_window(h);
+                } else {
+                    self.cancel_switch();
                 }
             }
         }
@@ -1891,8 +1909,8 @@ impl App {
             _ => return,
         };
         self.close(false);
-        let tools = self.st.cfg.tools.clone();
-        util::thread("open", move || crate::acts::launch(&tools, &program));
+        let (link, tools) = (self.link.clone(), self.st.cfg.tools.clone());
+        util::thread("open", move || crate::acts::tell(&link, crate::acts::launch(&tools, &program), crate::acts::named(&program)));
     }
     /// Gather the windows to choose from. `same`: only those of the app in front.
     fn begin_switch(&mut self, back: bool, same: bool) {
@@ -1920,18 +1938,36 @@ impl App {
     fn choose(&mut self, by: isize) {
         let n = self.st.switch.len();
         if n > 0 {
-            self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
-            self.dirty |= topic::VIEW;
+            self.keyboard_select((self.st.selected as isize + by).rem_euclid(n as isize) as usize);
         }
+    }
+    /// The keyboard takes over from hover until the pointer really moves again.
+    fn keyboard_select(&mut self, i: usize) {
+        self.st.selected = i;
+        if !self.st.cfg.switcher.by_click {
+            let at = self.pointer();
+            smooth_core::tasks::hold_switcher_hover(&mut self.switch_cursor, &mut self.st.pointed, at);
+        }
+        self.dirty |= topic::VIEW;
     }
     pub fn open_switcher(&mut self) {
         if keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
             self.open(What::Switcher, Some(self.switch_on), None);
         }
     }
-    fn end_switch(&mut self, back: bool) {
+    /// Give the chosen window the keyboard before a focused panel can hide and return it
+    /// to the previous app. A quick Alt+Tab has no switcher panel to close.
+    pub fn pick_window(&mut self, h: isize) {
+        self.activate(h);
+        if !self.switch_all.is_empty() && self.panel() != Some(&What::Switcher) {
+            self.clear_switch();
+        } else {
+            self.close(false);
+        }
+    }
+    fn cancel_switch(&mut self) {
         if self.panel() == Some(&What::Switcher) {
-            self.close(back);
+            self.close(true);
         } else {
             self.clear_switch();
         }
@@ -1964,18 +2000,19 @@ impl App {
         self.st.selected = smooth_core::tasks::leave(&mut self.st.switch, self.st.selected, h);
         self.dirty |= topic::VIEW;
         if self.switch_all.is_empty() {
-            self.end_switch(true);
+            self.cancel_switch();
         }
     }
     fn switch_key(&mut self, k: VIRTUAL_KEY) {
-        let filter = !self.st.draft(Field::Filter).is_empty();
+        let filter = !self.st.query(Field::Filter).is_empty();
         match self.ahead(k) {
-            VK_ESCAPE => return self.end_switch(true),
+            VK_ESCAPE => return self.cancel_switch(),
             VK_LEFT => return self.choose(-1),
             VK_RIGHT => return self.choose(1),
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
             VK_DELETE => {
                 if let Some(h) = self.st.switch.get(self.st.selected).copied() {
+                    self.keyboard_select(self.st.selected);
                     self.close_window(h);
                 }
                 return;
@@ -1991,9 +2028,23 @@ impl App {
             }
             VK_BACK => self.st.drafts.entry(Field::Filter).or_default().delete(Move::Left),
             _ => {
-                let c = unsafe { char::from_u32(MapVirtualKeyW(k.0 as u32, MAPVK_VK_TO_CHAR) & 0xffff) };
-                let Some(c) = c.filter(|c| c.is_alphanumeric() || *c == ' ') else { return };
-                self.st.drafts.entry(Field::Filter).or_default().insert(&c.to_lowercase().to_string());
+                let mut state = [0u8; 256];
+                let mut buf = [0u16; 4];
+                let text = unsafe {
+                    let _ = GetKeyboardState(&mut state);
+                    // Alt is held during Alt+Tab; clear it unless Ctrl is down too (AltGr).
+                    if state[VK_CONTROL.0 as usize] & 0x80 == 0 {
+                        state[VK_MENU.0 as usize] = 0;
+                        state[VK_LMENU.0 as usize] = 0;
+                        state[VK_RMENU.0 as usize] = 0;
+                    }
+                    let scan = MapVirtualKeyW(k.0 as u32, MAPVK_VK_TO_VSC);
+                    // Flag 4 leaves Windows' dead-key state alone.
+                    let n = ToUnicode(k.0 as u32, scan, Some(&state), &mut buf, 4);
+                    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+                };
+                let Some(s) = text.filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == ' ')) else { return };
+                self.st.drafts.entry(Field::Filter).or_default().insert(&s.to_lowercase());
             }
         }
         self.filter_switcher();
@@ -2010,13 +2061,12 @@ impl App {
             d(&a.1.r).total_cmp(&d(&b.1.r))
         });
         if let Some((i, _)) = best {
-            self.st.selected = i;
-            self.dirty |= topic::VIEW;
+            self.keyboard_select(i);
         }
     }
     fn filter_switcher(&mut self) {
         use smooth_core::search::{other_layout, score, score_exact};
-        let q = self.st.draft(Field::Filter).trim().to_string();
+        let q = self.st.query(Field::Filter).trim().to_string();
         let other = other_layout(&q);
         let st = &self.st;
         let fits = |h: &isize| {
@@ -2027,8 +2077,8 @@ impl App {
         };
         let v: Vec<isize> = self.switch_all.iter().filter(|h| fits(h)).copied().collect();
         self.st.switch = v;
-        self.st.selected = 0;
-        self.dirty |= topic::VIEW | topic::EDIT;
+        self.keyboard_select(0);
+        self.dirty |= topic::EDIT;
         if self.waiting(Tick::Switcher) {
             self.later(Tick::Switcher, 0);
         }
@@ -2359,6 +2409,11 @@ fn at_end(t: &TextBox) -> bool {
     t.anchor == t.caret && t.caret == t.len()
 }
 
+/// Fields whose results update live as the user types, including during IME composition.
+fn live_field(f: Field) -> bool {
+    matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find)
+}
+
 /// The result and the button that opens it have the same action, but different roles.
 fn opens_result(act: &Act, role: Role, selected: usize) -> bool {
     role == Role::Button && matches!(act, Act::Result(i) if *i == selected)
@@ -2367,6 +2422,11 @@ fn opens_result(act: &Act, role: Role, selected: usize) -> bool {
 /// A click beside the switcher only closes it, on the bar too.
 fn beside(open: Option<&What>, hit: Option<(Slot, Option<Place>)>) -> bool {
     open == Some(&What::Switcher) && !matches!(hit, Some((Slot::Sheet, _)))
+}
+
+/// Whether that is in the open panel: beside the bar, or in the island `own` that has grown into it.
+fn inside(slot: Slot, own: Option<Island>) -> bool {
+    slot == Slot::Pop || matches!(slot, Slot::Bar(i) if own == Some(i))
 }
 
 /// The window a button is about.
@@ -2405,20 +2465,20 @@ fn clicked_again(from: (i32, i32), at: (i32, i32), since: Duration, empty: bool)
     !pointer_moved(&mut Some(from), at) && (empty || since < Duration::from_millis(500))
 }
 
-fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
-    match *origin {
-        Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
-        Some(_) => {
-            *origin = None;
-            true
-        }
-        None => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_button_in_what_opened_by_pointing_leaves_it_open() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let own = |st: &State| crate::overlay::grows_from(st, &What::Shot);
+        assert!(inside(Slot::Bar(Island::Pill), own(&st)), "the card has grown out of the pill");
+        assert!(!inside(Slot::Bar(Island::Status), own(&st)));
+        st.cfg.bar.floating_panels = true;
+        assert!(inside(Slot::Pop, own(&st)) && !inside(Slot::Bar(Island::Pill), own(&st)), "it is beside the pill");
+    }
 
     #[test]
     fn a_whole_window_shows_after_a_rest_and_changes_at_once() {

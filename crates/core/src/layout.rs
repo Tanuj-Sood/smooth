@@ -1,7 +1,7 @@
 //! Where the islands go: side by side, a row in the middle of the screen and one at each end. On an upright bar a row is
 //! a column, and what is a width here is a height there.
 
-use crate::config::Edge;
+use crate::config::{Edge, Island};
 use crate::{rect, Rect};
 
 /// A place as the bar sees it: where along the bar it begins and how long it is, how far from the edge of the screen it
@@ -68,6 +68,15 @@ impl Edge {
     }
 }
 
+/// A point inside an island can land on the padding between a button and the screen edge.
+/// Keep a hit on the page itself ahead of one projected from the edge. Empty chrome still owns the point.
+pub fn bar_hit<T>(local: Option<(f32, f32)>, projected: impl FnOnce() -> Option<(f32, f32)>, hit: impl Fn(f32, f32) -> Option<T>) -> Option<Option<T>> {
+    if let Some((x, y)) = local {
+        return Some(hit(x, y).or_else(|| projected().and_then(|(x, y)| hit(x, y))));
+    }
+    projected().map(|(x, y)| hit(x, y))
+}
+
 /// Left, top, right and bottom, in pixels.
 pub type Sides = [i32; 4];
 
@@ -77,7 +86,11 @@ pub type Sides = [i32; 4];
 pub fn follow_room(window: Sides, old: Sides, new: Sides, most: i32) -> Option<Sides> {
     let beyond = [old[0] - window[0], old[1] - window[1], window[2] - old[2], window[3] - old[3]];
     let (least, largest) = (*beyond.iter().min()?, *beyond.iter().max()?);
-    (old != new && least >= 0 && largest <= most && largest - least <= 2).then(|| std::array::from_fn(|i| window[i] + new[i] - old[i]))
+    let uniform = largest - least <= 2;
+    let side_min = beyond[0].min(beyond[2]).min(beyond[3]);
+    let side_max = beyond[0].max(beyond[2]).max(beyond[3]);
+    let custom_top = beyond[1] <= 2 && side_max - side_min <= 2;
+    (old != new && least >= 0 && largest <= most && (uniform || custom_top)).then(|| std::array::from_fn(|i| window[i] + new[i] - old[i]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,6 +176,19 @@ pub fn make_room<K: Copy + PartialEq>(row: &[Placed<K>], new: Placed<K>, width: 
         x += p.w + gap;
     }
     out
+}
+
+/// Islands with no place among those that should be showing. Neither an empty tray nor a pill hidden at rest needs a place.
+pub fn missing_islands(on: impl Iterator<Item = Island>, placed: impl Fn(Island) -> bool, empty_tray: bool, idle_pill: bool) -> Vec<Island> {
+    on.filter(|i| {
+        let absent_on_purpose = match i {
+            Island::Tray => empty_tray,
+            Island::Pill => idle_pill,
+            _ => false,
+        };
+        !absent_on_purpose && !placed(*i)
+    })
+    .collect()
 }
 
 /// How many apps fit. With overflow one slot goes to the "more" button.
@@ -262,6 +288,25 @@ pub fn above_keyboard(screen: (i32, i32, i32, i32), keyboard: (i32, i32, i32, i3
 mod tests {
     use super::*;
     #[test]
+    fn padding_does_not_interrupt_a_button_on_the_way_to_the_edge() {
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            let size = edge.turn((84.0, 48.0));
+            let button = edge.place(size, Seat { at: 2.0, len: 38.0, off: 7.0, deep: 34.0 });
+            for offset in -8..=24 {
+                let p = edge.place(size, Seat { at: 20.0, off: offset as f32, ..Seat::default() });
+                let local = rect(0.0, 0.0, size.0, size.1).contains(p.x, p.y).then_some((p.x, p.y));
+                let target = bar_hit(local, || Some(edge.turn((20.0, 24.0))), |x, y| button.contains(x, y).then_some(1));
+                assert_eq!(target, Some(Some(1)), "{edge:?} at {offset}");
+            }
+        }
+    }
+    #[test]
+    fn direct_hits_win_and_blank_chrome_still_blocks_the_surface_behind_it() {
+        assert_eq!(bar_hit(Some((1.0, 2.0)), || panic!(), |_, y| Some(y)), Some(Some(2.0)));
+        assert_eq!(bar_hit(Some((1.0, 2.0)), || None, |_, _| None::<u8>), Some(None));
+        assert_eq!(bar_hit(None, || None, |_, _| None::<u8>), None);
+    }
+    #[test]
     fn a_place_is_the_same_seen_from_every_edge() {
         let screen = (1920.0, 1080.0);
         let seat = Seat { at: 100.0, len: 42.0, off: 8.0, deep: 46.0 };
@@ -302,6 +347,10 @@ mod tests {
         assert_eq!(follow_room([100, 100, 900, 700], taskbar, all, 20), None);
         assert_eq!(follow_room([-8, -8, 1288, 1400], taskbar, all, 20), None);
         assert_eq!(follow_room([-8, -8, 2568, 1400], taskbar, taskbar, 20), None);
+        // Custom-titlebar maximized windows (e.g. Terminal / Chrome / Electron) may have a 0 px top border.
+        assert_eq!(follow_room([-8, 0, 2568, 1400], taskbar, [0, 30, 2560, 1360], 20), Some([-8, 30, 2568, 1368]));
+        assert_eq!(follow_room([-8, 0, 1288, 1400], taskbar, all, 20), None);
+        assert_eq!(follow_room([100, 0, 2568, 1400], taskbar, all, 20), None);
     }
     #[test]
     fn who_is_away_keeps_the_place() {
@@ -414,6 +463,17 @@ mod tests {
         assert!(even(&p) && p.last().unwrap().x + p.last().unwrap().w <= 992.0);
         assert_eq!(names(&p), "spa", "the outermost gives way");
     }
+    #[test]
+    fn only_islands_missing_for_lack_of_room_are_reported() {
+        use Island::{Apps, Github, Pill, Status, Tray};
+        let on = || [Apps, Pill, Status, Tray, Github].into_iter();
+        let placed = |i| [Apps, Status].contains(&i);
+        assert_eq!(missing_islands(on(), placed, true, true), [Github]);
+        assert_eq!(missing_islands(on(), placed, true, false), [Pill, Github]);
+        assert_eq!(missing_islands(on(), placed, false, true), [Tray, Github]);
+        assert_eq!(missing_islands(on().filter(|i| *i != Github), placed, true, true), []);
+    }
+
     #[test]
     fn overflow_keeps_room_for_more() {
         assert_eq!(fit_apps(5, 40.0, 10.0, 210.0), 5);

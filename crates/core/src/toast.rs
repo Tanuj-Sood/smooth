@@ -3,36 +3,35 @@
 /// The words in it, one entry for each piece of text that is not empty. `values` are the names and words
 /// that Windows keeps beside the text, for the places where it only says `{name}`.
 pub fn lines(xml: &str, values: &[(String, String)]) -> Vec<String> {
-    texts(xml, values).into_iter().filter(|(_, source)| !source).map(|(t, _)| t).collect()
+    visual(xml, values).lines
 }
 /// Where it comes from, if it says so apart from the message. Browsers put the address of the website there.
 pub fn source(xml: &str, values: &[(String, String)]) -> Option<String> {
-    let (t, _) = texts(xml, values).into_iter().find(|(_, source)| *source)?;
-    Some(t.strip_prefix("www.").unwrap_or(&t).to_string())
+    visual(xml, values).source
 }
-/// Each piece of text, and whether it is the source.
-fn texts(xml: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
-    let mut out = vec![];
+
+#[derive(Default)]
+pub struct Visual {
+    pub lines: Vec<String>,
+    pub source: Option<String>,
+    pub face: Option<Face>,
+}
+/// Read the visible parts together. A picture written as part of the message
+/// or belonging to a button is never the sender's picture.
+pub fn visual(xml: &str, values: &[(String, String)]) -> Visual {
+    let mut out = Visual::default();
+    let mut picture = None;
     // Buttons and fields come after the visible part.
     let mut rest = xml;
-    while let Some(i) = rest.find('<') {
-        rest = &rest[i + 1..];
-        // Comments, processing instructions and CDATA outside a text element
-        // are not elements, even if they contain something that looks like one.
-        if let Some((body, end)) = [("!--", "-->"), ("?", "?>"), ("![CDATA[", "]]>")].iter().find_map(|(start, end)| Some((rest.strip_prefix(start)?, end))) {
-            let Some((_, tail)) = body.split_once(end) else { break };
-            rest = tail;
-            continue;
-        }
-        if rest.starts_with("/visual") {
+    while let Some((name, tag, after)) = tags(rest).next() {
+        if name == "/visual" || name == "actions" || name == "visual" && tag.ends_with('/') {
             break;
         }
-        let Some(tag) = rest.strip_prefix("text") else { continue };
-        rest = tag;
-        let Some(end) = end_of_tag(rest) else { break };
-        let (tag, after) = (&rest[..end], &rest[end + 1..]);
         rest = after;
-        if tag.ends_with('/') || !tag.is_empty() && !tag.starts_with(char::is_whitespace) {
+        if name == "image" && picture.is_none() && attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("appLogoOverride")) {
+            picture = Some(tag);
+        }
+        if name != "text" || tag.ends_with('/') {
             continue;
         }
         let Some((text, tail)) = text_content(after) else { break };
@@ -40,11 +39,38 @@ fn texts(xml: &str, values: &[(String, String)]) -> Vec<(String, bool)> {
         let words = value(text.trim(), values).unwrap_or(text.trim());
         if !words.is_empty() {
             // However a file ends its lines, XML has only one way.
-            let source = attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("attribution"));
-            out.push((words.replace("\r\n", "\n"), source));
+            if attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("attribution")) {
+                out.source.get_or_insert_with(|| words.strip_prefix("www.").unwrap_or(words).replace("\r\n", "\n"));
+            } else {
+                out.lines.push(words.replace("\r\n", "\n"));
+            }
         }
     }
+    out.face = picture.and_then(|tag| {
+        let path = file(&attr(tag, "src")?)?;
+        Some(Face { path, round: attr(tag, "hint-crop").is_some_and(|c| c.eq_ignore_ascii_case("circle")) })
+    });
     out
+}
+/// The name, attributes and remaining XML of each real tag. Comments, processing
+/// instructions and literal text can all contain what looks like another tag.
+fn tags(mut xml: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    std::iter::from_fn(move || loop {
+        let (_, rest) = xml.split_once('<')?;
+        if let Some((body, end)) = [("!--", "-->"), ("?", "?>"), ("![CDATA[", "]]>")].iter().find_map(|(start, end)| Some((rest.strip_prefix(start)?, end))) {
+            xml = body.split_once(end)?.1;
+            continue;
+        }
+        if rest.starts_with('!') {
+            return None;
+        }
+        let end = end_of_tag(rest)?;
+        let tag = &rest[..end];
+        let bare = tag.strip_suffix('/').unwrap_or(tag);
+        let name = bare.split_once(char::is_whitespace).map_or(bare, |(name, _)| name);
+        xml = &rest[end + 1..];
+        return Some((name, &tag[name.len()..], xml));
+    })
 }
 /// What a piece of text says, and what follows it. In CDATA everything is meant as it stands, also what looks like a tag.
 fn text_content(mut s: &str) -> Option<(String, &str)> {
@@ -57,6 +83,8 @@ fn text_content(mut s: &str) -> Option<(String, &str)> {
         }
         s = if let Some(comment) = tag.strip_prefix("!--") {
             comment.split_once("-->")?.1
+        } else if let Some(instruction) = tag.strip_prefix('?') {
+            instruction.split_once("?>")?.1
         } else if let Some(literal) = tag.strip_prefix("![CDATA[") {
             let (literal, tail) = literal.split_once("]]>")?;
             out.push_str(literal);
@@ -94,16 +122,7 @@ pub struct Face {
 
 /// The picture that stands in for the app's icon, if it is a file on this PC.
 pub fn face(xml: &str) -> Option<Face> {
-    let mut rest = xml;
-    while let Some(i) = rest.find("<image") {
-        rest = &rest[i + 6..];
-        let tag = &rest[..end_of_tag(rest)?];
-        if attr(tag, "placement").is_some_and(|p| p.eq_ignore_ascii_case("appLogoOverride")) {
-            let path = file(&attr(tag, "src")?)?;
-            return Some(Face { path, round: attr(tag, "hint-crop").is_some_and(|c| c.eq_ignore_ascii_case("circle")) });
-        }
-    }
-    None
+    visual(xml, &[]).face
 }
 
 /// Whether it waits for an answer, as a call, an alarm and a reminder do. That takes its buttons.
@@ -112,8 +131,8 @@ pub fn asks(xml: &str) -> bool {
 }
 /// What the first tag says about all of it.
 fn head(xml: &str) -> Option<&str> {
-    let rest = &xml[xml.find("<toast")? + 6..];
-    Some(&rest[..end_of_tag(rest)?]).filter(|t| t.starts_with(char::is_whitespace))
+    let (name, tag, _) = tags(xml).next()?;
+    (name == "toast").then_some(tag)
 }
 
 /// What a click on a notification does.
@@ -128,7 +147,9 @@ pub enum Click {
 }
 /// What a click on it does, if it says so.
 pub fn click(xml: &str) -> Option<Click> {
-    let tag = head(xml)?;
+    activation(head(xml)?)
+}
+fn activation(tag: &str) -> Option<Click> {
     let words = attr(tag, "launch").filter(|w| !w.is_empty())?;
     match attr(tag, "activationType").unwrap_or_default().to_ascii_lowercase().as_str() {
         "protocol" => is_link(&words).then_some(Click::Open(words)),
@@ -140,8 +161,8 @@ pub fn click(xml: &str) -> Option<Click> {
 /// notification: they remember which one leads where.
 pub fn click_named(xml: &str, tag: &str) -> Option<Click> {
     // Mostly the first tag says nothing at all.
-    let elsewhere = head(xml).is_some_and(|t| attr(t, "activationType").is_some());
-    click(xml).or_else(|| (xml.contains("<toast") && !elsewhere && tag_words(tag).is_some()).then(|| Click::Named(tag.into())))
+    let toast = head(xml)?;
+    activation(toast).or_else(|| (attr(toast, "activationType").is_none() && tag_words(tag).is_some()).then(|| Click::Named(tag.into())))
 }
 /// How a program made with Electron is told that the notification of this name was clicked. It takes the words apart at
 /// these signs, so a name with one of them would not arrive whole.
@@ -171,6 +192,14 @@ fn is_link(s: &str) -> bool {
     named && !["file", "shell", "search", "search-ms", "ms-msdt"].iter().any(|n| scheme.eq_ignore_ascii_case(n))
 }
 
+/// The app id behind a notification, matching exact id, dotted child id, or display name regardless of letter case.
+pub fn sender<'a>(id: &'a str, name: &str, apps: &[(&'a str, &'a str)]) -> &'a str {
+    let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
+    let app = apps.iter().find(|(a, _)| *a == id).or_else(|| apps.iter().filter(|(a, _)| under(a)).max_by_key(|(a, _)| a.len()));
+    let name = (!name.is_empty()).then(|| name.to_lowercase());
+    app.or_else(|| name.as_deref().and_then(|want| apps.iter().find(|(_, n)| n.to_lowercase() == want))).map_or(id, |(a, _)| *a)
+}
+
 /// Those of one sender together, as places in the list, which has the newest first. Whoever sent something last comes first.
 pub fn groups<K: PartialEq>(from: &[K]) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = vec![];
@@ -193,8 +222,11 @@ pub fn callers(from: &[&str]) -> String {
 
 /// What to write on the badge of an app: its number, or nothing for a sign that only wants to be noticed. `None`: no badge.
 pub fn badge(xml: &str) -> Option<String> {
-    let rest = &xml[xml.find("<badge")? + 6..];
-    let v = attr(&rest[..end_of_tag(rest)?], "value")?;
+    let (name, tag, _) = tags(xml).next()?;
+    if name != "badge" {
+        return None;
+    }
+    let v = attr(tag, "value")?;
     match v.trim().parse::<u32>() {
         Ok(0) => None,
         Ok(n) if n > 99 => Some("99+".into()),
@@ -205,17 +237,29 @@ pub fn badge(xml: &str) -> Option<String> {
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let mut at = 0;
+    // Most callers give only the portion after the element's name; the manifest
+    // lookup also includes that name. Read complete quoted values before looking
+    // at the next attribute, so text inside them never becomes another attribute.
+    let mut rest = if tag.starts_with(char::is_whitespace) { tag } else { &tag[tag.find(char::is_whitespace)?..] };
     loop {
-        let i = at + tag[at..].find(name)?;
-        at = i + name.len();
-        let Some(v) = tag[at..].trim_start().strip_prefix('=').map(str::trim_start) else { continue };
-        if !tag[..i].ends_with(char::is_whitespace) {
-            continue;
+        rest = rest.trim_start();
+        let end = rest.find(|c: char| c.is_whitespace() || c == '=')?;
+        let key = &rest[..end];
+        if key.is_empty() {
+            return None;
         }
-        let q = v.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        let v = &v[1..];
-        return Some(plain(&v[..v.find(q)?]));
+        let value = rest[end..].trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let value = &value[1..];
+        let i = value.find(quote)?;
+        if key == name {
+            return Some(plain(&value[..i]));
+        }
+        rest = &value[i + 1..];
+        // A following attribute must be separated by whitespace.
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
     }
 }
 fn plain(s: &str) -> String {
@@ -280,6 +324,16 @@ mod tests {
         assert_eq!(source(xml, &[]).as_deref(), Some("actual source"));
     }
     #[test]
+    fn attribute_words_inside_values_are_not_attributes() {
+        let xml = r#"<toast><visual><binding><text lang="example placement='attribution'">Message</text><text placement="attribution">Origin</text></binding></visual></toast>"#;
+        assert_eq!(lines(xml, &[]), ["Message"]);
+        assert_eq!(source(xml, &[]).as_deref(), Some("Origin"));
+        let xml = r#"<image alt="Pic placement='appLogoOverride'" placement="hero" src="C:/hero.png"/><image alt="A hint-crop='circle'" src="C:/profile.png" placement='appLogoOverride'/>"#;
+        assert_eq!(face(xml), Some(Face { path: "C:\\profile.png".into(), round: false }));
+        assert_eq!(attr(r#" other="x name='not it'" name = 'real &amp; value'"#, "name").as_deref(), Some("real & value"));
+        assert_eq!(attr(r#" other='x name="not it"'"#, "name"), None);
+    }
+    #[test]
     fn names_those_who_wrote_the_most() {
         assert_eq!(callers(&["Chat", "Mail", "Mail", "Shop", "News", "Mail"]), "Mail 3 · Chat · Shop");
         assert_eq!(callers(&[]), "");
@@ -339,6 +393,7 @@ mod tests {
         let xml = "<visual><text>A &amp; <![CDATA[</text> &amp; </visual>]]> B</text><text>Next</text></visual><text>Action</text>";
         assert_eq!(lines(xml, &[]), ["A & </text> &amp; </visual> B", "Next"]);
         assert_eq!(lines("<text>One<!-- two --> three</text>", &[]), ["One three"]);
+        assert_eq!(lines("<text>One<?info > </text> ?> three</text>", &[]), ["One three"]);
         assert_eq!(lines("<text>One <b>two</b></text><text>Next</text>", &[]), ["One two", "Next"]);
         assert!(lines("<text><![CDATA[unfinished</text>", &[]).is_empty());
     }
@@ -353,6 +408,41 @@ mod tests {
         assert_eq!(lines(&of(&own), &values), own);
         assert_eq!(lines(&of(&["{title}"]), &[]), ["{title}"]);
         assert_eq!(source(r#"<text placement="attribution">{title}</text>"#, &values).as_deref(), Some("Ola & {body}"));
+    }
+    #[test]
+    fn only_the_real_toast_sets_the_click_and_scenario() {
+        let xml = "<?xml version='1.0'?><!-- <toast launch='old'/> --><toast launch='new' scenario='alarm'/>";
+        assert_eq!(click(xml), Some(Click::Tell("new".into())));
+        assert!(asks(xml));
+        assert_eq!(click_named("<!--<toast/>-->", "abc"), None);
+        assert_eq!(click_named("<toasts/>", "abc"), None);
+        assert_eq!(click_named("<toast/>", "abc"), Some(Click::Named("abc".into())));
+    }
+    #[test]
+    fn literal_images_are_ignored() {
+        let picture = r"<image placement='appLogoOverride' src='C:\real.png'/>";
+        let xml = format!(r"<visual><text><![CDATA[<image placement='appLogoOverride' src='C:\sample.png'/>]]></text>{picture}</visual>");
+        assert_eq!(face(&xml).unwrap().path, r"C:\real.png");
+        assert_eq!(face(&format!("<!--{picture}-->")), None);
+        assert_eq!(face(&picture.replace("<image ", "<images ")), None);
+        assert_eq!(face(&format!("<toast><visual/><actions>{picture}</actions></toast>")), None);
+    }
+    #[test]
+    fn the_value_comes_from_the_real_badge() {
+        assert_eq!(badge("<!--<badge value='9'/>--><badge value='3'/>").as_deref(), Some("3"));
+        assert_eq!(badge("<badges value='4'/>"), None);
+    }
+    #[test]
+    fn reads_a_notification_with_its_sender_and_first_source() {
+        let xml = r"<toast><visual><binding>
+            <text>{title}</text><text>One &amp; two</text>
+            <text placement='attribution'>www.example.com</text><text placement='attribution'>Second</text>
+            <image placement='appLogoOverride' src='C:\real.png' hint-crop='circle'/>
+            </binding></visual><actions><text>Reply</text></actions></toast>";
+        let v = visual(xml, &[("title".into(), "New message".into())]);
+        assert_eq!(v.lines, ["New message", "One & two"]);
+        assert_eq!(v.source.as_deref(), Some("example.com"));
+        assert_eq!(v.face, Some(Face { path: r"C:\real.png".into(), round: true }));
     }
     #[test]
     fn finds_who_wrote() {
@@ -427,6 +517,16 @@ mod tests {
         }
         assert_eq!(session(app, &format!("session-local_{}", "a".repeat(65))), None);
         assert_eq!(session("Other_app!App", "session-local_f2b0"), None);
+    }
+    #[test]
+    fn finds_the_sender_regardless_of_case() {
+        let apps = [(r"C:\Apps\limusic.exe", "limusic"), ("Example.App", "Example"), ("Example.App.Child", "Example Child")];
+        assert_eq!(sender("Example.App", "Other", &apps), "Example.App");
+        assert_eq!(sender("Example.App.Sub", "Other", &apps), "Example.App");
+        assert_eq!(sender("Example.App.Child.Sub", "Other", &apps), "Example.App.Child");
+        assert_eq!(sender("com.limusic.native", "Limusic", &apps), r"C:\Apps\limusic.exe");
+        assert_eq!(sender("com.limusic.native", "", &apps), "com.limusic.native");
+        assert_eq!(sender("com.unknown.app", "Unknown", &apps), "com.unknown.app");
     }
     #[test]
     fn leaves_the_rest_alone() {

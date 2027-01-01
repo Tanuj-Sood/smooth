@@ -7,9 +7,11 @@ use std::time::Duration;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_D, VK_F4, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT, VK_TAB};
 
+const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
 const PLACE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,10 +47,19 @@ fn sort_out(ids: &[u8], shown: &[u8], name: impl Fn(&str) -> String) -> Desks {
     }
     Desks { all, shown: ids.iter().position(|i| i == shown).unwrap_or(0) }
 }
+/// The list belongs to the user, but Windows keeps the one that is shown for each logon session.
+fn current_place() -> String {
+    let mut session = 0;
+    unsafe {
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
+    }
+    format!(r"{EXPLORER}\SessionInfo\{session}\VirtualDesktops")
+}
 fn read() -> Desks {
     let bytes = |name| util::reg_bytes(HKEY_CURRENT_USER, PLACE, name).unwrap_or_default();
     let name = |id: &str| util::reg_text(HKEY_CURRENT_USER, &format!(r"{PLACE}\Desktops\{id}"), "Name").unwrap_or_default().trim().into();
-    sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), name)
+    let current = util::reg_bytes(HKEY_CURRENT_USER, &current_place(), "CurrentVirtualDesktop").or_else(|| util::reg_bytes(HKEY_CURRENT_USER, PLACE, "CurrentVirtualDesktop")).unwrap_or_default();
+    sort_out(&bytes("VirtualDesktopIDs"), &current, name)
 }
 
 struct Event(HANDLE);
@@ -82,7 +93,9 @@ pub fn watch(post: Post<Desks>) -> Option<Watch> {
     util::thread("desks", move || unsafe {
         let mut key = HKEY::default();
         let Some(changed) = Event::new() else { return };
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(PLACE), None, KEY_NOTIFY, &mut key).is_err() {
+        // Windows 11 has both in one place. Explorer writes to the one above it all the time, which is no news to us.
+        let apart = util::reg_bytes(HKEY_CURRENT_USER, PLACE, "CurrentVirtualDesktop").is_none();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(if apart { EXPLORER } else { PLACE }), None, KEY_NOTIFY, &mut key).is_err() {
             return;
         }
         let mut last = None;
@@ -147,6 +160,12 @@ mod tests {
         assert_eq!((d.all.len(), d.shown), (2, 1));
         assert_eq!(sort_out(&one, &[], name).shown, 0);
         assert_eq!(sort_out(&[], &two, name), Desks::default(), "nobody has made a second one yet");
+    }
+    #[test]
+    fn the_current_desktop_comes_from_this_session() {
+        let mut session = 0;
+        assert!(unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }.is_ok());
+        assert_eq!(current_place(), format!(r"{EXPLORER}\SessionInfo\{session}\VirtualDesktops"));
     }
     #[test]
     fn watching_ends_when_nobody_cares() {

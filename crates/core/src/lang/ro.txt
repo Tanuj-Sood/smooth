@@ -16,7 +16,7 @@
 @add_joiners = la, la ora, ora, pe, pe data de, în
 @add_at = la, la ora, ora
 @add_am = dimineața, dimineaţa, dimineata, de dimineață
-@add_pm = seara, după-amiaza, după-amiază, dupa-amiaza, după amiaza, după amiază
+@add_pm = seara, seară, după-amiaza, după-amiază, dupa-amiaza, după amiaza, după amiază
 @add_hours = h, oră, ora, ore, deore
 @add_minutes = min, minut, minute, deminute
 @add_seconds = s, sec, secundă, secunda, secunde, desecunde
@@ -146,6 +146,7 @@ Stopwatch = Cronometru
 Timer: 1h 30… = Timer: 1h 30…
 Delete = Șterge
 Clear everything = Golește tot
+Delete what is shown = Șterge ce se vede
 Later = Mai târziu
 Not now = Nu acum
 Earlier = Mai devreme

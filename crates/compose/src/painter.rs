@@ -1,7 +1,7 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
 //! All coordinates are device-independent pixels.
 use crate::gfx::Gfx;
-use crate::reading::{reads_rtl, shown};
+use crate::reading::{reads_rtl, shown, text_direction};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
@@ -182,9 +182,19 @@ impl Shared {
             Ok(f)
         }
     }
-    fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
+    /// The layout's edge and the direction of its text are independent.
+    fn text_format(&self, text: &str, t: TextStyle, mirrored: bool) -> Result<(IDWriteTextFormat, bool)> {
+        let (rtl, swap) = text_direction(text, mirrored);
+        let align = match t.align {
+            Align::Left if swap => Align::Right,
+            Align::Right if swap => Align::Left,
+            a => a,
+        };
+        Ok((self.format(t.size, t.weight, align, t.wrap, false, rtl)?, rtl))
+    }
+    fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>, rtl: bool) -> Result<IDWriteTextLayout> {
         unsafe {
-            let f = self.format(size, weight, Align::Left, wrap.is_some(), false, false)?;
+            let f = self.format(size, weight, Align::Left, wrap.is_some(), false, rtl)?;
             let l = self.dwrite.CreateTextLayout(&text.encode_utf16().collect::<Vec<_>>(), &f, wrap.unwrap_or(1e5), 1e5)?;
             l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })?;
             Ok(l)
@@ -200,7 +210,8 @@ impl Shared {
             return *m;
         }
         let mut m = DWRITE_TEXT_METRICS::default();
-        let Ok(()) = self.layout(&shown(text, zero, false), size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
+        let rtl = reads_rtl(text);
+        let Ok(()) = self.layout(&shown(text, zero, rtl), size, weight, wrap, rtl).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
         if wrap.is_none() {
             let mut w = self.widths.borrow_mut();
@@ -214,7 +225,7 @@ impl Shared {
     /// How far below the middle of the line its letters stand.
     pub fn baseline(&self, text: &str, size: f32, weight: u16) -> f32 {
         let (mut m, mut n) = ([DWRITE_LINE_METRICS::default()], 0);
-        let ok = self.layout(text, size, weight, None).and_then(|l| unsafe { l.GetLineMetrics(Some(&mut m), &mut n) });
+        let ok = self.layout(text, size, weight, None, reads_rtl(text)).and_then(|l| unsafe { l.GetLineMetrics(Some(&mut m), &mut n) });
         if ok.is_ok() {
             m[0].baseline - m[0].height / 2.0
         } else {
@@ -553,16 +564,9 @@ impl<'a> Painter<'a> {
         let Some(b) = self.brush(t.color) else { return };
         unsafe {
             let sh = &self.gfx.shared;
-            // The sides of a text that is read from right to left are named the other way round.
-            let rtl = self.mirrored && reads_rtl(s);
+            let Ok((f, rtl)) = sh.text_format(s, t, self.mirrored) else { return };
             let shown = shown(s, self.zero(), rtl);
-            let align = match t.align {
-                Align::Left if self.mirrored != rtl => Align::Right,
-                Align::Right if self.mirrored != rtl => Align::Left,
-                a => a,
-            };
             let a = self.at(a);
-            let Ok(f) = sh.format(t.size, t.weight, align, t.wrap, false, rtl) else { return };
             let utf: Vec<u16> = shown.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
@@ -707,5 +711,36 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_format_reads_both_languages_without_moving_the_layout_edge() -> Result<()> {
+        let fonts = Gfx::fonts()?;
+        for (locale, mirrored) in [("en-US", false), ("ar-SA", true)] {
+            fonts.set_locale(locale, '0');
+            for (s, rtl) in [("Smooth שלום!", true), ("مرحبا (12%)", true), ("Settings", false), ("482 913", false)] {
+                for align in [Align::Left, Align::Center, Align::Right] {
+                    let style = TextStyle { size: 14.0, weight: 400, align, color: Color::WHITE, wrap: false };
+                    let (format, reading) = fonts.text_format(s, style, mirrored)?;
+                    let expected_alignment = match align {
+                        Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                        Align::Left if mirrored == rtl => DWRITE_TEXT_ALIGNMENT_LEADING,
+                        Align::Right if mirrored != rtl => DWRITE_TEXT_ALIGNMENT_LEADING,
+                        _ => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    };
+                    assert_eq!(reading, rtl);
+                    unsafe {
+                        assert_eq!(format.GetReadingDirection(), if rtl { DWRITE_READING_DIRECTION_RIGHT_TO_LEFT } else { DWRITE_READING_DIRECTION_LEFT_TO_RIGHT });
+                        assert_eq!(format.GetTextAlignment(), expected_alignment);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

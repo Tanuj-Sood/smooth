@@ -2,7 +2,7 @@
 use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::looks::{Asks, Looks};
-use smooth_core::toast::{asks, click_named, face, lines, session, source, tag_words, Click, Face};
+use smooth_core::toast::{asks, click_named, session, tag_words, visual, Click, Face, Visual};
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::File;
@@ -104,7 +104,7 @@ fn notes(db: &Db, now: i64, booted: i64, known: &[Note]) -> Option<Vec<Note>> {
         // Without that table there is still the text.
         let values = if xml.contains('{') { db.rows(VALUES, id as i64).unwrap_or_default() } else { vec![] };
         let values: Vec<(String, String)> = values.into_iter().filter_map(|r| <[String; 2]>::try_from(r).ok()).map(|[k, v]| (k, v)).collect();
-        let mut lines = lines(&xml, &values);
+        let Visual { mut lines, face, source } = visual(&xml, &values);
         let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
         out.push(Note {
             id,
@@ -114,8 +114,8 @@ fn notes(db: &Db, now: i64, booted: i64, known: &[Note]) -> Option<Vec<Note>> {
             title,
             body: lines.join("\n"),
             at: at.parse::<i64>().unwrap_or(0) / SECOND - EPOCH,
-            face: face(&xml),
-            source: source(&xml, &values),
+            face,
+            source,
             asks: asks(&xml),
             tray: None,
         });

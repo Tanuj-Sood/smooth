@@ -191,6 +191,16 @@ pub fn draw(ui: &mut Ui) {
             ui.button(list.cut_bottom(28.0).center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
             list.cut_bottom(6.0);
         }
+        if on == Tab::Stash && rows > 0 {
+            // The two buttons wait below the rows, and only the rows scroll: at the end of a long list
+            // they would be a scroll away.
+            let foot = list.cut_bottom(28.0);
+            if let [more, clear] = foot.center(foot.w.min(340.0), 28.0).columns(2, 8.0)[..] {
+                ui.button(more, None, tr("Show everything"), Kind::Quiet, Act::Open(What::Clips));
+                ui.button(clear, None, tr("Clear everything"), Kind::Quiet, Act::StashClear);
+            }
+            list.cut_bottom(6.0);
+        }
         if rows == 0 {
             match on {
                 Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
@@ -204,8 +214,7 @@ pub fn draw(ui: &mut Ui) {
                 Tab::Lyrics => no_words(ui, list),
             }
         } else {
-            let extra = if on == Tab::Stash { 34.0 } else { 0.0 };
-            ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
+            ui.out.body = Some((list, rows as f32 * row_height(on)));
         }
     }
     if st.cfg.home.calendar {
@@ -360,7 +369,8 @@ fn loudness(ui: &mut Ui, mut r: Rect, source: &str) {
         Act::MuteApp(s.exe.clone(), !s.muted),
     );
     icon.role = Role::Toggle(s.muted);
-    let line = rect(r.x + 4.0, r.y, r.w - 10.0, r.h);
+    // No higher than this, or `input` takes it for a thick slider and the handle runs ahead of the pointer.
+    let line = rect(r.x + 4.0, r.cy() - 13.0, r.w - 10.0, 26.0);
     let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
     ui.p.fill(bar, 2.0, c.track);
     ui.p.fill(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), 2.0, c.dim);
@@ -500,9 +510,6 @@ pub fn body(ui: &mut Ui) {
                     ui.text(&sub, rect(r.x, r.y + 24.0, r.w, 16.0), 11.5, 400, c.dim);
                 }
             }
-            let [more, clear] = a.center(a.w.min(340.0), 28.0).columns(2, 8.0)[..] else { return };
-            ui.button(more, None, tr("Show everything"), Kind::Quiet, Act::Open(What::Clips));
-            ui.button(clear, None, tr("Clear everything"), Kind::Quiet, Act::StashClear);
         }
         Tab::Todo => {
             for (i, t) in st.todos.iter().enumerate() {
@@ -678,10 +685,8 @@ pub fn day(ui: &mut Ui) {
     let list = st.agenda(st.day);
     let times: Vec<(bool, String)> = list
         .iter()
-        .map(|(start, end, _, _, own, _)| match part(*start, *end, st.day) {
+        .map(|(start, end, _, _, _, _)| match part(*start, *end, st.day) {
             Part::Whole => (true, tr("All day").into()),
-            // One of your own without a time is kept at midnight.
-            Part::From(0) if own.is_some() => (true, tr("All day").into()),
             Part::From(m) => (false, st.clock(m)),
             Part::Until(m) => (false, format!("– {}", st.clock(m))),
         })
@@ -722,6 +727,37 @@ mod tests {
         (1..=n)
             .map(|id| Note { id, app: "Mail".into(), aumid: String::new(), title: "Hi".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false })
             .collect()
+    }
+
+    #[test]
+    fn a_thin_slider_of_the_player_is_not_taken_for_a_thick_one() {
+        let easel = Easel::new();
+        let mut st = state();
+        let now = std::time::Instant::now();
+        st.track = Some(smooth_platform::media::Track {
+            app: "player.exe".into(),
+            title: "Song".into(),
+            artist: String::new(),
+            cover: None,
+            playing: false,
+            position: 30.0,
+            duration: 200.0,
+            at: now,
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            source: None,
+            sources: 1,
+        });
+        st.sound.sessions = vec![smooth_platform::audio::Session { exe: "player.exe".into(), volume: 0.5, muted: false, playing: true }];
+        let ctx = screen(1080.0);
+        let out = easel.draw(&st, ctx, size(&st, ctx), draw);
+        let sliders: Vec<_> = out.spots.iter().filter(|s| matches!(s.act, Act::Slide(Slide::Seek | Slide::App(_)))).collect();
+        assert_eq!(sliders.len(), 2);
+        // Above this height the pointer is read as on a slider with round ends, which these do not have.
+        for s in sliders {
+            assert!(s.r.h <= 26.0, "{}: {} high, {} wide", s.label, s.r.h, s.r.w);
+        }
     }
 
     #[test]
@@ -781,7 +817,7 @@ mod tests {
     fn every_event_of_a_full_day_can_be_reached() {
         let easel = Easel::new();
         let mut st = state();
-        st.own = (8..15).map(|h| smooth_core::store::OwnEvent { title: "Lunch".into(), start: st.day.at(h * 60) }).collect();
+        st.own = (8..15).map(|h| smooth_core::store::OwnEvent { title: "Lunch".into(), start: st.day.at(h * 60), all_day: None }).collect();
         let ctx = screen(1080.0);
         let (list, total) = easel.draw(&st, ctx, size(&st, ctx), draw).day.unwrap();
         assert_eq!((list.h, total), (4.0 * EVENT, 7.0 * EVENT));
@@ -813,7 +849,7 @@ mod tests {
         let mut st = state();
         // Six weeks, and more on that day than is ever shown.
         st.day = smooth_core::date::Date::new(2026, 8, 14);
-        st.own = (8..14).map(|h| smooth_core::store::OwnEvent { title: "Lunch".into(), start: st.day.at(h * 60) }).collect();
+        st.own = (8..14).map(|h| smooth_core::store::OwnEvent { title: "Lunch".into(), start: st.day.at(h * 60), all_day: None }).collect();
         st.track = Some(smooth_platform::media::Track {
             app: String::new(),
             title: "Song".into(),

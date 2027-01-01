@@ -3,7 +3,6 @@ use crate::vpn::{self, Vpn};
 use crate::{headset, hotspot, Post};
 pub use smooth_core::bluetooth::Bluetooth;
 use smooth_core::bluetooth::{devices, kind, Level, Paired};
-use smooth_core::hush::{out, Hush};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -16,7 +15,8 @@ use windows::Foundation::TypedEventHandler;
 use windows::Networking::Connectivity::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::WiFi::*;
-use windows::Win32::System::Registry::{RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+use windows::Win32::System::Registry::{RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Wifi {
@@ -42,15 +42,17 @@ pub struct Net {
     pub online: bool,
     /// Name of the connection; the network's name on Wi-Fi.
     pub name: String,
+    /// Name of the active Wi-Fi network even when a virtual or TUN adapter carries the default route.
+    pub wifi_name: Option<String>,
     pub wireless: bool,
     /// 0–4.
     pub bars: u8,
     /// `None`: this computer has no such radio.
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
-    /// Whether everything that sends is off. `None`: nothing here does.
+    /// System airplane mode, independent of any individual radio.
     pub airplane: Option<bool>,
-    /// Airplane mode, chosen in Windows or here. Wi-Fi and Bluetooth can still be switched on in that of Windows.
+    /// The bar can still show the registry state when the radio manager is unavailable.
     pub flight: bool,
     /// Whether the connection is shared, as far as that is watched.
     pub hotspot: Option<bool>,
@@ -76,7 +78,7 @@ impl Net {
     /// Leave the switches as they are shown, because this was read before one of them was used.
     pub fn keep_switches(&mut self, shown: &Net) {
         (self.wifi, self.bluetooth) = (shown.wifi, shown.bluetooth);
-        (self.airplane, self.hotspot) = (shown.airplane, shown.hotspot);
+        (self.airplane, self.flight, self.hotspot) = (shown.airplane, shown.flight, shown.hotspot);
     }
     pub fn asked(&self, d: &Bluetooth) -> Option<Asked> {
         self.asked.iter().find(|a| a.device == d.container).copied()
@@ -189,12 +191,34 @@ fn power(on: bool, which: impl Fn(&Radio) -> bool) {
 fn is(r: &Radio, kind: RadioKind) -> bool {
     r.Kind().is_ok_and(|k| k == kind)
 }
-/// Each with whether it is off.
-fn resting(all: &[Radio]) -> Vec<(String, bool)> {
-    all.iter().map(|r| (r.Name().unwrap_or_default().to_string(), !sends(r))).collect()
+// The undocumented Windows Radio Management service. Keep the two slots before
+// get_system_radio_state in their original order. Never write the registry directly.
+#[interface("db3afbfb-08e6-46c6-aa70-bf9a34c30ab7")]
+unsafe trait IRadioManager: IUnknown {
+    fn is_rm_supported(&self, supported: *mut u32) -> HRESULT;
+    fn get_ui_radio_instances(&self, instances: *mut *mut std::ffi::c_void) -> HRESULT;
+    fn get_system_radio_state(&self, enabled: *mut i32, hardware: *mut i32, reason: *mut i32) -> HRESULT;
+    fn set_system_radio_state(&self, enabled: i32) -> HRESULT;
+}
+const RADIO_MANAGER: GUID = GUID::from_u128(0x581333f6_28db_41be_bc7a_ff201f12f3f6);
+pub const AIRPLANE_PAGE: &str = "ms-settings:network-airplanemode";
+
+fn airplane(request: Option<bool>) -> Option<bool> {
+    // The network worker has initialized COM. All output pointers live through their calls.
+    unsafe {
+        let manager: IRadioManager = CoCreateInstance(&RADIO_MANAGER, None, CLSCTX_LOCAL_SERVER).ok()?;
+        let mut supported = 0;
+        if manager.is_rm_supported(&mut supported).is_err() || supported == 0 {
+            return None;
+        }
+        let read = || {
+            let (mut enabled, mut hardware, mut reason) = (0, 0, 0);
+            manager.get_system_radio_state(&mut enabled, &mut hardware, &mut reason).is_ok().then_some(enabled != 0)
+        };
+        smooth_core::hush::airplane(request, read, |enabled| manager.set_system_radio_state(i32::from(enabled)).is_ok())
+    }
 }
 
-/// Where Windows keeps the airplane mode. There is no function that tells it.
 const AIRPLANE: &str = r"SYSTEM\CurrentControlSet\Control\RadioManagement\SystemRadioState";
 /// The radios tell of their own changes, but this one is written later, or alone when they were off already.
 fn watch_airplane(tx: Sender<Cmd>) {
@@ -204,16 +228,39 @@ fn watch_airplane(tx: Sender<Cmd>) {
         return;
     }
     let k = k.0 as isize;
-    crate::util::thread("airplane", move || while unsafe { RegNotifyChangeKeyValue(HKEY(k as _), false, REG_NOTIFY_CHANGE_LAST_SET, None, false) }.is_ok() && tx.send(Cmd::Refresh).is_ok() {});
+    crate::util::thread("airplane", move || unsafe {
+        let k = HKEY(k as _);
+        while RegNotifyChangeKeyValue(k, false, REG_NOTIFY_CHANGE_LAST_SET, None, false).is_ok() && tx.send(Cmd::Refresh).is_ok() {}
+        let _ = RegCloseKey(k);
+    });
 }
 
 fn status(n: &mut Net) {
-    (n.online, n.name, n.wireless, n.bars) = (false, String::new(), false, 0);
-    let Ok(p) = NetworkInformation::GetInternetConnectionProfile() else { return };
-    n.online = p.GetNetworkConnectivityLevel().is_ok_and(|l| l == NetworkConnectivityLevel::InternetAccess);
-    n.wireless = p.IsWlanConnectionProfile().unwrap_or(false);
-    n.name = p.ProfileName().map(|s| s.to_string()).unwrap_or_default();
-    n.bars = p.GetSignalBars().and_then(|b| b.Value()).unwrap_or(4).min(4);
+    (n.online, n.name, n.wifi_name, n.wireless, n.bars) = (false, String::new(), None, false, 0);
+    if let Ok(p) = NetworkInformation::GetInternetConnectionProfile() {
+        n.online = p.GetNetworkConnectivityLevel().is_ok_and(|l| l == NetworkConnectivityLevel::InternetAccess);
+        n.wireless = p.IsWlanConnectionProfile().unwrap_or(false);
+        n.name = p.ProfileName().map(|s| s.to_string()).unwrap_or_default();
+        n.bars = p.GetSignalBars().and_then(|b| b.Value()).unwrap_or(4).min(4);
+    }
+    if n.wireless && !n.name.is_empty() {
+        n.wifi_name = Some(n.name.clone());
+    } else if let Ok(all) = NetworkInformation::GetConnectionProfiles() {
+        for p in all {
+            if p.IsWlanConnectionProfile().unwrap_or(false) && p.GetNetworkConnectivityLevel().is_ok_and(|l| l != NetworkConnectivityLevel::None) {
+                if let Ok(name) = p.ProfileName() {
+                    let s = name.to_string();
+                    if !s.is_empty() {
+                        n.wifi_name = Some(s);
+                        if !n.wireless {
+                            n.bars = p.GetSignalBars().and_then(|b| b.Value()).unwrap_or(4).min(4);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Entry {
@@ -435,13 +482,18 @@ fn sorts() -> [(bool, Result<HSTRING>); 2] {
 
 fn paired() -> Vec<Bluetooth> {
     const DEVICE: &HSTRING = h!("System.Devices.Aep.ContainerId");
+    const PRESENT: &HSTRING = h!("System.Devices.Aep.IsPresent");
     const MAJOR: &HSTRING = h!("System.Devices.Aep.Bluetooth.Cod.Major");
     const MINOR: &HSTRING = h!("System.Devices.Aep.Bluetooth.Cod.Minor");
     const APPEARANCE: &HSTRING = h!("System.Devices.Aep.Bluetooth.Le.Appearance");
     let ask = |low_energy: bool, selector: Result<HSTRING>| -> Result<Vec<Paired>> {
-        let all = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector?, &names(&[CONNECTED, DEVICE, MAJOR, MINOR, APPEARANCE]))?.join()?;
+        let all = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector?, &names(&[CONNECTED, DEVICE, PRESENT, MAJOR, MINOR, APPEARANCE]))?.join()?;
         let one = |d: DeviceInformation| {
             let p = d.Properties().ok()?;
+            // Pairings left behind by a Bluetooth adapter that is no longer plugged in are not present; Windows hides them too.
+            if property::<bool>(&p, PRESENT) == Some(false) {
+                return None;
+            }
             let class = property(&p, MAJOR).zip(property(&p, MINOR));
             Some(Paired {
                 name: d.Name().ok()?.to_string(),
@@ -542,8 +594,6 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
             std::mem::forget(r);
         }
         watch_airplane(own.clone());
-        let mut hush = Hush::default();
-        let mut flight = false;
         let mut watch = Watch::default();
         let mut watchers: Vec<DeviceWatcher> = vec![];
         let mut net = Net::default();
@@ -591,10 +641,13 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                     }
                 }
                 Cmd::Watch(w) => watch = w,
+                Cmd::Refresh => net.airplane = airplane(None),
                 Cmd::Airplane(on) => {
-                    flight = on;
-                    let list = hush.set(&resting(&radios()), on);
-                    power(!on, |r| r.Name().is_ok_and(|n| list.contains(&n.to_string())));
+                    net.airplane = airplane(Some(on));
+                    if net.airplane != Some(on) {
+                        crate::util::open(AIRPLANE_PAGE);
+                        net.airplane = airplane(None);
+                    }
                     net.asked.clear();
                     devices = true;
                 }
@@ -680,8 +733,8 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
             status(&mut net);
             let all = radios();
             let on = |k| all.iter().find(|r| is(r, k)).map(sends);
-            (net.wifi, net.bluetooth, net.airplane) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth), out(&resting(&all)));
-            net.flight = flight && net.airplane == Some(true) || crate::util::reg_u32(HKEY_LOCAL_MACHINE, AIRPLANE, "") == Some(1);
+            (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
+            net.flight = net.airplane.unwrap_or_else(|| crate::util::reg_u32(HKEY_LOCAL_MACHINE, AIRPLANE, "") == Some(1));
             if watch.hotspot {
                 net.hotspot = hotspot::get();
             }

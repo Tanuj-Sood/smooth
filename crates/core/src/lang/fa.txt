@@ -153,6 +153,7 @@ Stopwatch = کرنومتر
 Timer: 1h 30… = تایمر: 1 س 30 د…
 Delete = حذف
 Clear everything = پاک کردن همه
+Delete what is shown = حذف موارد نمایش‌داده‌شده
 Later = بعداً
 Not now = الان نه
 Earlier = پیش‌تر

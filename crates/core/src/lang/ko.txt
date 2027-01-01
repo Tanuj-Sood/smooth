@@ -146,6 +146,7 @@ Stopwatch = 스톱워치
 Timer: 1h 30… = 타이머: 1시간 30분…
 Delete = 삭제
 Clear everything = 모두 지우기
+Delete what is shown = 표시된 항목 삭제
 Later = 나중에
 Not now = 나중에
 Earlier = 이전

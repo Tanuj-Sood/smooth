@@ -163,6 +163,18 @@ fn plan_limits() {
 }
 
 #[test]
+fn notification_controls() {
+    feed(
+        &[
+            r#"<toast scenario="reminder"><visual><text><![CDATA[Meet & greet]]></text></visual><actions><action activationType="system" arguments="dismiss"/></actions></toast>"#,
+            r#"<!-- <toast launch="old"/> --><toast launch="new"/>"#,
+            r#"<?xml version="1.0"?><badge value="7"/>"#,
+        ],
+        |xml| drop((toast::asks(xml), toast::click_named(xml, "abc"), toast::badge(xml))),
+    );
+}
+
+#[test]
 fn typed_text() {
     let today = Date::new(2026, 12, 24);
     i18n::set_typed(&["ja", "ko", "vi", "es", "fr"].map(String::from));

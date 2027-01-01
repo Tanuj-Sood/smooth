@@ -18,7 +18,7 @@
 @add_joiners = kl, kl., klokken, på, den, d.
 @add_at = kl, kl., klokken
 @add_am = om morgenen, om formiddagen
-@add_pm = om eftermiddagen, om aftenen
+@add_pm = om eftermiddagen, om aftenen, aften
 @add_hours = t, time, timer
 @add_minutes = min, minut, minutter
 @add_seconds = s, sek, sekund, sekunder
@@ -148,6 +148,7 @@ Stopwatch = Stopur
 Timer: 1h 30… = Timer: 1t 30…
 Delete = Slet
 Clear everything = Ryd alt
+Delete what is shown = Slet det viste
 Later = Senere
 Not now = Ikke nu
 Earlier = Tidligere

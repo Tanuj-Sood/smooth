@@ -94,6 +94,9 @@ To put a moving value somewhere *at once*, start an animation of a millisecond (
 and is wrong now and then: the compositor skips a value it believes to be there already, and does not know where an animation has left it.
 For the same reason a spring from a value to the same value is not started at all.
 
+A spring does not end by itself. Once it has come to rest, Windows wakes the thread that started it for every picture on the screen, until something takes
+its place. So all of them are started in `compose/springs.rs`, which puts each one where it ends when it has got there. Measured on Windows 10.
+
 If Windows is set to show no animations, or `look.animations` says so, values jump and only short fades remain.
 
 ## Painting
@@ -227,7 +230,8 @@ goes back to where it was before Start.
 `core/stash.rs` keeps the list, `shell/clips.rs` does everything with it. Pictures are saved the way they were copied, each in a folder
 of its own, so that the file can have a name that says something wherever it is dragged to. The folder is named after the
 picture, so the same one is never there twice. There is room for 60 pictures and 150 other things, or for fewer or more if somebody wants that; what
-is kept for good does not count. What is to be forgotten after some days goes with the minute of the clock, so nothing runs for it.
+is kept for good does not count. The button that clears the list under Win+V goes by what the list shows, so after a search or with only the
+pictures it leaves the rest alone. What is to be forgotten after some days goes with the minute of the clock, so nothing runs for it.
 
 The list and its pictures are sealed with the key Windows keeps for the user (`platform/vault.rs`), so another account, or a disk in another
 computer, shows nothing. It does not help against programs of the same user. What older versions wrote is read as it is. A picture that another
@@ -278,6 +282,10 @@ goes, and a screenshot that nobody took flies back into the pill.
 Whoever asks Explorer for something waits for its answer. That is what the thread `taskbar` is for: the interface only ever leaves a
 request there and goes on, even if Explorer never answers. On the way out it waits two seconds, and leaves the rest to the guard.
 
+Programs that ask whether the taskbar hides itself hear that it does not (`answer_appbar`): it never comes back, and browsers would leave two
+lines of pixels free for it below a maximised window. Explorer puts its own taskbar in front now and then, for up to two seconds, and then
+it answers itself. What is maximised does not ask again on its own, so it has to work out its frame anew once we are back (`look_again`).
+
 The bar reserves its strip as an ordinary app bar, so maximised windows end above it. How high that is depends on the distance from the
 edge, which one can choose; the windows hear of a new one only when the slider is at rest. A bar that hides by itself reserves nothing.
 Explorer does not always say so when it drops the strip, so the look every two seconds (see *Hiding*) compares the work area too, and asks for
@@ -313,6 +321,9 @@ goes by a list of its own that nobody can read, so the two may disagree. `wins.r
 `core/tasks.rs` decides: it stays out unless its app is in `always_show`. The same goes for windows that let clicks through. Tool windows and
 windows that belong to another one are never offered.
 
+Nor does Windows tell anybody when a window that is there already comes back onto the taskbar with `AddTab`. So one that is not on the bar
+when it is shown or comes to the front is looked at again after a second (`Tick::Newcomer`).
+
 ## Hiding
 
 What a screen shows of the bar is one of four things (`Side` in `shell/overlay.rs`): all of it, only the pill, only a panel in the middle
@@ -335,8 +346,12 @@ reaches it), whether the pointer called it back, whether something of it is open
 - In Xbox mode every screen counts as covered by a game, and the bar reserves no space. Windows says when that mode begins and ends.
 - Pointing at “Show desktop” shows the desktop by the same effect of Windows as the preview of a window, if peeking is on.
 - “Show desktop” puts the desktop in front of a program in full screen without minimising it. What is behind the desktop covers nothing.
+- Nor does a window that has the size of the screen but cannot be seen: wholly see-through, or cut to a smaller shape.
 - The window of a screenshot tool lies over everything, the bar too, and the taskbar would not show it. The bar stays where it is below it, instead of
-  leaving and coming back for every screenshot.
+  leaving and coming back for every screenshot. Some tools, Snow Shot for one, show that window again without putting it above all others. So Smooth
+  hears of it when it is shown (`Change::Capture`), goes right behind it, and is not raised above it until it is gone.
+  Such a tool has a window for every screen, and only one of them is in front. So nothing of ours is raised on
+  a screen where one lies over it (`wins::hidden`), or the open settings would be there twice: in the picture and above it.
 - The space between an island and the edge belongs to the island. The pointer that called the bar is right there, so it already points at something,
   and the edge is easy to hit.
 - To notice windows that come close, Smooth listens to the end of every move, and to changes of place only from the thread of the window in
