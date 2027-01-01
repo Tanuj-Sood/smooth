@@ -77,10 +77,10 @@ pub fn convert(query: &str) -> Option<(String, String)> {
     }
     // Temperature is affine, not a ratio.
     if matches!(words[1], "c" | "celsius") && matches!(words[3], "f" | "fahrenheit") {
-        return Some((format!("{} °F", crate::calc::show(value * 9.0 / 5.0 + 32.0)), query.trim().to_string()));
+        return Some((format!("{} °F", crate::calc::show(value * 9.0 / 5.0 + 32.0, false)), query.trim().to_string()));
     }
     if matches!(words[1], "f" | "fahrenheit") && matches!(words[3], "c" | "celsius") {
-        return Some((format!("{} °C", crate::calc::show((value - 32.0) * 5.0 / 9.0)), query.trim().to_string()));
+        return Some((format!("{} °C", crate::calc::show((value - 32.0) * 5.0 / 9.0, false)), query.trim().to_string()));
     }
     let (from_label, from_factor) = unit(words[1])?;
     let (to_label, to_factor) = unit(words[3])?;
@@ -88,7 +88,7 @@ pub fn convert(query: &str) -> Option<(String, String)> {
         return None;
     }
     let answer = value * from_factor / to_factor;
-    answer.is_finite().then(|| (format!("{} {to_label}", crate::calc::show(answer)), query.trim().to_string()))
+    answer.is_finite().then(|| (format!("{} {to_label}", crate::calc::show(answer, false)), query.trim().to_string()))
 }
 
 #[cfg(test)]
