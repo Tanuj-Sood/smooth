@@ -140,6 +140,8 @@ fn pin(desk: &ContainerVisual, edge: Edge, m: &Monitor) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Here,
+    /// The bar, but not the dynamic island: it stays hidden until called or it has news.
+    BarOnly,
     /// Only the pill, because it has something to say.
     Pill,
     /// Nothing of it, but there is a panel in the middle of the screen.
@@ -159,10 +161,13 @@ pub struct Scene {
     pub used: bool,
     pub middle: bool,
     pub news: bool,
+    /// The pill is a dynamic island, away from the bar.
+    pub dynamic: bool,
 }
 impl Side {
     pub fn of(s: Scene) -> Side {
         match s {
+            _ if (!s.away || s.revealed || s.used) && s.dynamic && !s.news => Side::BarOnly,
             _ if !s.away || s.revealed || s.used => Side::Here,
             _ if s.news => Side::Pill,
             _ if s.middle => Side::Panel,
@@ -172,6 +177,7 @@ impl Side {
     pub fn shows(self, i: Island) -> bool {
         match self {
             Side::Here => true,
+            Side::BarOnly => i != Island::Pill,
             Side::Pill => i == Island::Pill,
             Side::Panel | Side::Gone => false,
         }
@@ -1019,7 +1025,7 @@ impl Overlay {
                 _ => (r.left, r.top, r.right - self.spared, r.bottom, 0),
             });
         }
-        if st.cfg.bar.dynamic_island && st.cfg.pill.at_rest == smooth_core::config::AtRest::Nothing && self.side != Side::Here && !self.kept_off {
+        if st.cfg.bar.dynamic_island && !self.kept_off {
             let w = (220.0 * k) as i32;
             v.push(((self.m.w - w) / 2, 0, (self.m.w + w) / 2, self.strip(), 0));
         }
@@ -1677,5 +1683,12 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill) && !Side::Pill.shows(Island::Apps));
+        // A dynamic island stays hidden while the bar is here or called from its own edge.
+        let dynamic = Scene { dynamic: true, ..Default::default() };
+        assert_eq!(Side::of(dynamic), Side::BarOnly);
+        assert_eq!(Side::of(Scene { revealed: true, ..dynamic }), Side::BarOnly);
+        assert_eq!(Side::of(Scene { news: true, ..dynamic }), Side::Here);
+        assert_eq!(Side::of(Scene { away: true, news: true, ..dynamic }), Side::Pill);
+        assert!(!Side::BarOnly.shows(Island::Pill) && Side::BarOnly.shows(Island::Apps));
     }
 }

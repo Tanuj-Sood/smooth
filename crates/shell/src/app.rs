@@ -1072,7 +1072,7 @@ impl App {
             Tick::Reveal => {
                 // A window may have come into the corner by now.
                 self.look_around();
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_island_edge(s)) {
+                if let Some(s) = self.screens.iter().find(|s| !self.covered.contains(&s.m.id) && self.at_island_edge(s)) {
                     self.island_revealed = Some(s.m.id);
                     self.look_around();
                 } else if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
@@ -2664,11 +2664,8 @@ impl App {
                 revealed: self.revealed == Some(id),
                 used: called || panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                news: pointed
-                    || shot
-                    || self.news(id, full)
-                    || self.island_revealed == Some(id)
-                    || (self.st.cfg.bar.dynamic_island && !full && self.st.cfg.pill.at_rest != smooth_core::config::AtRest::Nothing),
+                news: pointed || shot || self.news(id, full) || self.island_revealed == Some(id),
+                dynamic: self.st.cfg.bar.dynamic_island,
             });
             if s.side != side {
                 let from = self.along(&self.screens[n]);
@@ -2694,7 +2691,7 @@ impl App {
         let toast = st.cfg.alerts.card == Corner::Off && st.toast.as_ref().is_some_and(|t| t.until > now);
         let told = st.tells(monitor) && (code || toast);
         let playing = st.music().is_some_and(|t| t.playing);
-        let timer = st.timer.is_some();
+        let timer = st.timer.is_some() || (st.cfg.bar.voice_pill && st.sound.discord_voice);
         level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || song || typing || st.cfg.bar.dynamic_island && (playing || timer))
     }
     /// Where the pointer is on the desktop, or where a finger was a moment ago. Automatic checks only pretend to have one.
