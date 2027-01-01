@@ -96,6 +96,17 @@ impl Animated {
     pub fn value(&self, now: Instant) -> f32 {
         self.at(now).0
     }
+    /// How long until it is within `eps` of its target and stays there.
+    pub fn left(&self, now: Instant, eps: f32) -> Duration {
+        if self.settled(now) {
+            return Duration::ZERO;
+        }
+        let gone = now.saturating_duration_since(self.start).as_secs_f32();
+        const STEP: f32 = 0.004;
+        let steps = ((self.spring.settle(0.0005) - gone) / STEP).max(0.0) as u32;
+        let far = |i: &u32| (self.spring.sample(self.from, self.velocity, self.target, gone + *i as f32 * STEP).0 - self.target).abs() > eps;
+        (0..=steps).rev().find(far).map_or(Duration::ZERO, |i| Duration::from_secs_f32((i + 1) as f32 * STEP))
+    }
     pub fn settled(&self, now: Instant) -> bool {
         self.instant || now.saturating_duration_since(self.start).as_secs_f32() > self.spring.settle(0.0005)
     }
@@ -134,7 +145,7 @@ pub enum Speed {
 pub struct Motion {
     pub style: Style,
     pub speed: Speed,
-    /// Windows' "Animation effects" is off: everything arrives at once.
+    /// No animations are wanted: everything arrives at once.
     pub reduced: bool,
 }
 
@@ -172,6 +183,10 @@ impl Motion {
     pub fn follow(&self) -> Option<Spring> {
         self.spring(22.0, 0.82)
     }
+    /// One line of a song giving way to the next: slow enough to be seen, done long before the one after it.
+    pub fn verse(&self) -> (Option<Spring>, Duration) {
+        (self.spring(11.0, 0.85), self.time(240.0))
+    }
     pub fn content_in(&self) -> Duration {
         self.time(150.0)
     }
@@ -188,7 +203,17 @@ impl Motion {
     }
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
-        self.spring(24.0, 1.0)
+        self.spring(18.0, 1.0)
+    }
+    /// The run-up before that: how fast it sets out the other way, as a part of the whole way each second. With the spring it
+    /// gets faster, so it goes equally far back at any speed. What is close to the pointer goes further, and nothing where
+    /// it is to be calm.
+    pub fn run_up(&self, near: f32) -> Option<f32> {
+        self.sink().filter(|_| self.style != Style::Calm).map(|s| s.omega * (0.36 + 0.22 * near))
+    }
+    /// How long that can be seen.
+    pub fn sinking(&self) -> Duration {
+        self.time(260.0)
     }
     /// When the wave that starts at the pointer gets `far` away from it.
     pub fn wave(&self, far: f32) -> Duration {
@@ -241,6 +266,46 @@ mod tests {
     }
 
     #[test]
+    fn leaving_can_be_seen() {
+        for speed in [Speed::Relaxed, Speed::Normal, Speed::Snappy] {
+            let m = Motion { speed, ..Default::default() };
+            let gone = |part: f32| m.sink().unwrap().sample(0.0, 0.0, 1.0, m.sinking().as_secs_f32() * part).0;
+            assert!(gone(0.2) < 0.4 && gone(1.0) > 0.9, "{speed:?}: {} {}", gone(0.2), gone(1.0));
+        }
+    }
+
+    #[test]
+    fn the_bar_lifts_a_little_and_leaves_as_soon_as_before() {
+        for speed in [Speed::Relaxed, Speed::Normal, Speed::Snappy] {
+            let m = Motion { speed, ..Default::default() };
+            for (near, height) in [(0.0, 2.0..4.0), (1.0, 5.0..8.0)] {
+                let at = |part| m.sink().unwrap().sample(0.0, -76.0 * m.run_up(near).unwrap(), 76.0, m.sinking().as_secs_f32() * part);
+                assert!(height.contains(&-at(0.08).0), "{:?}", at(0.08));
+                assert!(at(0.25).1 > 0.0, "on its way after a quarter of the time");
+                assert!((0.9..=1.0).contains(&(at(1.0).0 / 76.0)));
+            }
+        }
+        for m in [Motion { reduced: true, ..Default::default() }, Motion { style: Style::Calm, ..Default::default() }] {
+            assert_eq!(m.run_up(1.0), None);
+        }
+    }
+    #[test]
+    fn it_is_there_when_it_says_so() {
+        let t0 = Instant::now();
+        for z in [0.5, 0.78, 1.0, 1.6] {
+            let mut a = Animated::new(0.0);
+            assert_eq!(a.left(t0, 1.0), Duration::ZERO);
+            a.go(t0, 300.0, Some(Spring::new(21.0, z)));
+            let there = a.left(t0, 1.0);
+            assert!((a.value(t0 + there - Duration::from_millis(4)) - 300.0).abs() > 1.0, "{z}: not sooner");
+            for ms in (0..1000).step_by(5) {
+                assert!((a.value(t0 + there + Duration::from_millis(ms)) - 300.0).abs() <= 1.0, "{z}: and it stays");
+            }
+            let later = a.left(t0 + there / 2, 1.0);
+            assert!(later.abs_diff(there / 2) <= Duration::from_millis(5), "{z}: {later:?} of {there:?}");
+        }
+    }
+    #[test]
     fn velocity_is_the_derivative() {
         for z in [0.5, 0.8, 1.0, 1.6] {
             let s = Spring::new(12.0, z);
@@ -264,15 +329,6 @@ mod tests {
         assert!((x - x2).abs() < 1e-3 && (v - v2).abs() < 1e-2 && v > 0.0);
     }
 
-    #[test]
-    fn reduced_motion_covers_every_token() {
-        let m = Motion { reduced: true, ..Default::default() };
-        assert!(m.panel().is_none() && m.retreat().is_none() && m.follow().is_none());
-        assert!(m.emerge(1.0).is_none() && m.sink().is_none() && m.bounce().is_none());
-        assert!(m.swing().is_none() && m.feedback().is_none());
-        assert_eq!(m.content_in(), Duration::ZERO);
-        assert_eq!(m.popover(), Duration::ZERO);
-    }
     #[test]
     fn reduced_motion_is_instant() {
         let m = Motion { reduced: true, ..Default::default() };

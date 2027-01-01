@@ -3,21 +3,28 @@
 use crate::image::{self, Pixels};
 use crate::util::{hwnd, id, text};
 use crate::Post;
-use std::cell::RefCell;
+use smooth_core::config::tray_key;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Icon {
     pub hwnd: isize,
     pub uid: u32,
     guid: u128,
+    /// Window handles, list positions and tooltips can all change during a session.
+    pub pin_key: String,
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
     pub hidden: bool,
@@ -26,25 +33,73 @@ pub struct Icon {
 }
 
 impl Icon {
+    pub fn available(&self) -> bool {
+        !self.hidden && !self.of_windows() && self.image.is_some()
+    }
+
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
     }
+
+    fn matches(&self, guid: u128, hwnd: isize, uid: u32) -> bool {
+        if guid != 0 {
+            self.guid == guid
+        } else {
+            self.guid == 0 && self.hwnd == hwnd && self.uid == uid
+        }
+    }
+}
+
+fn pin_key(r: &Request, by_guid: bool) -> String {
+    if by_guid {
+        return format!("guid:{:032x}", r.guid);
+    }
+    let h = hwnd(r.hwnd);
+    if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
+        return tray_key(&format!("app:{}", crate::util::file_stem(&path).to_lowercase()), r.uid);
+    }
+    // A higher-integrity process may not allow a query for its executable.
+    let mut name = [0u16; 256];
+    let len = unsafe { GetClassNameW(h, &mut name) };
+    tray_key(&format!("class:{}", String::from_utf16_lossy(&name[..len as usize])), r.uid)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Icons(Vec<Icon>),
+    /// The small pictures programs put on their taskbar buttons, most often a number.
+    Badges(Badges),
+    /// How far they are with something, by window.
+    Progress(HashMap<isize, Progress>),
     /// An old-style balloon: icon owner, title, text.
     Balloon {
         hwnd: isize,
         title: String,
         body: String,
+        /// Unknown when it was there before us.
+        icon: Option<Icon>,
     },
 }
 
+/// By window.
+pub type Badges = HashMap<isize, Arc<Pixels>>;
+
+/// How far a program is, such as with copying files, as it tells its taskbar button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Progress {
+    pub percent: u8,
+    pub pace: Pace,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pace {
+    Going,
+    Paused,
+    Failed,
+}
+
 /// One request to add, change or remove an icon, as it travels between processes.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Request {
     what: u32,
     hwnd: isize,
@@ -59,6 +114,16 @@ struct Request {
     version: u32,
     title: String,
     guid: u128,
+}
+impl Request {
+    /// The GUID, if it says that it names its icon by one.
+    fn named(&self) -> u128 {
+        if self.flags & NIF_GUID.0 != 0 {
+            self.guid
+        } else {
+            0
+        }
+    }
 }
 fn parse(b: &[u8]) -> Option<Request> {
     let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
@@ -85,30 +150,67 @@ fn parse(b: &[u8]) -> Option<Request> {
     })
 }
 
+/// An icon and its place on screen.
+struct Located {
+    hwnd: isize,
+    uid: u32,
+    guid: u128,
+    place: RECT,
+}
+impl Located {
+    fn new(i: &Icon, place: RECT) -> Self {
+        Self { hwnd: i.hwnd, uid: i.uid, guid: i.guid, place }
+    }
+}
+/// The one under the pointer, and the one clicked last: its menu stays after the pointer has gone.
+static HOVERED: Mutex<Option<Located>> = Mutex::new(None);
+static CLICKED: Mutex<Option<Located>> = Mutex::new(None);
+
+/// A program asks where its icon is (`Shell_NotifyIconGetRect`), often to put a menu there. It asks
+/// twice, for the corner and for the size. Explorer would name a place on its hidden taskbar.
+/// Questions about icons that nobody touches still go to Explorer.
+fn whereabouts(b: &[u8], icon: &Located) -> Option<isize> {
+    let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    if u(0)? != 0x3475_3423 {
+        return None;
+    }
+    let guid = u128::from_le_bytes(b.get(24..40)?.try_into().unwrap());
+    let same = if guid != 0 { guid == icon.guid } else { (u(16)? as i32 as isize, u(20)?) == (icon.hwnd, icon.uid) };
+    let (x, y) = match u(4)? {
+        1 => (icon.place.left, icon.place.top),
+        2 => (icon.place.right - icon.place.left, icon.place.bottom - icon.place.top),
+        _ => return None,
+    };
+    same.then_some(((y as i16 as i32) << 16 | x as u16 as i32) as isize)
+}
+
 const ADD: u32 = 0;
 const MODIFY: u32 = 1;
 const DELETE: u32 = 2;
 const SETVERSION: u32 = 4;
 
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
-fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> Option<bool> {
-    let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
-    let at = list.iter().position(|i| if by_guid { i.guid == r.guid } else { i.hwnd == r.hwnd && i.uid == r.uid });
+fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>, removed: impl FnOnce(Icon)) -> Option<bool> {
+    let guid = r.named();
+    // A program may have an icon named by GUID and one by number, with the same number in both. Only when a change fits none
+    // of them is it for the one whose GUID was left out this time.
+    let same = |i: &Icon| guid == 0 && r.what != ADD && (i.hwnd, i.uid) == (r.hwnd, r.uid);
+    let at = list.iter().position(|i| i.matches(guid, r.hwnd, r.uid)).or_else(|| list.iter().position(same));
     match r.what {
         DELETE => at.map(|i| {
-            list.remove(i);
+            removed(list.remove(i));
             true
         }),
         SETVERSION => at.map(|i| {
-            list[i].version = r.version;
-            false
+            // Clicks are sent from a copy of the list, which has to learn it too.
+            std::mem::replace(&mut list[i].version, r.version) != r.version
         }),
         ADD | MODIFY => {
             if r.what == MODIFY && at.is_none() {
                 return None;
             }
             let i = at.unwrap_or_else(|| {
-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid: if by_guid { r.guid } else { 0 }, tip: String::new(), image: None, hidden: false, callback: 0, version: 0 });
+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid, pin_key: pin_key(r, guid != 0), ..Default::default() });
                 list.len() - 1
             });
             let before = list[i].clone();
@@ -125,7 +227,10 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 o.tip = r.tip.clone();
             }
             if r.flags & NIF_ICON.0 != 0 {
-                if let Some(p) = image(r.hicon) {
+                // No picture is one half of blinking. The icon keeps its place until the other half comes.
+                if let (0, Some(p)) = (r.hicon, &mut o.image) {
+                    std::sync::Arc::make_mut(p).bgra.fill(0);
+                } else if let Some(p) = image(r.hicon) {
                     if o.image.as_deref() != Some(&p) {
                         o.image = Some(p.into());
                     }
@@ -140,9 +245,136 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
     }
 }
 
+/// A program that was running before us sent its icon to Explorer, and may from then on only change it. Such a change can say
+/// all there is to know, and then the icon is taken over.
+fn adopt(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> bool {
+    let all = NIF_MESSAGE.0 | NIF_ICON.0;
+    r.hwnd != 0 && r.flags & all == all && apply(list, &Request { what: ADD, ..r.clone() }, image, drop) == Some(true)
+}
+
+/// On TaskbarCreated some programs (e.g. Proton VPN) delete their icon before adding it
+/// again. The delete can come to us and the add go to Explorer's new window.
+#[derive(Default)]
+struct Restart {
+    bar: isize,
+    wait: u8,
+    removed: Vec<Removed>,
+}
+struct Removed {
+    guid: u128,
+    hwnd: isize,
+    uid: u32,
+    pid: u32,
+}
+impl Restart {
+    fn remember(&mut self, i: &Icon, owner: impl Fn(isize) -> u32) {
+        // A delete can precede the first tick of a restart. Ignore ordinary deletes
+        // while the taskbar from the last tick is still alive.
+        if !i.available() || (self.wait == 0 && owner(self.bar) != 0) {
+            return;
+        }
+        let pid = owner(i.hwnd);
+        if pid != 0 && pid != std::process::id() {
+            self.removed.push(Removed { guid: i.guid, hwnd: i.hwnd, uid: i.uid, pid });
+        }
+    }
+
+    /// Once the new taskbar has settled, ask only owners whose icons never came back.
+    fn tick(&mut self, bar: isize, in_front: bool, icons: &[Icon], pid: impl Fn(isize) -> u32) -> Vec<isize> {
+        if bar != self.bar {
+            self.bar = bar;
+            self.wait = 2;
+            return vec![];
+        }
+        if self.wait == 0 {
+            self.removed.clear();
+            return vec![];
+        }
+        self.wait -= 1;
+        if self.wait > 0 {
+            return vec![];
+        }
+        let mut ask = vec![];
+        for r in self.removed.drain(..) {
+            if bar == 0 || !in_front || icons.iter().any(|i| i.matches(r.guid, r.hwnd, r.uid)) {
+                continue;
+            }
+            if !ask.contains(&r.hwnd) && pid(r.hwnd) == r.pid {
+                ask.push(r.hwnd);
+            }
+        }
+        ask
+    }
+}
+
+/// While Explorer's window is in front, icons go there and never reach us. Afterwards the programs without an
+/// icon here are asked again. Those that have one are left alone: they would take it away and add it again.
+fn without_icon(windows: impl IntoIterator<Item = isize>, icons: &[Icon], pid: impl Fn(isize) -> u32) -> Vec<isize> {
+    let known: Vec<u32> = icons.iter().map(|i| pid(i.hwnd)).chain([std::process::id()]).collect();
+    windows.into_iter().filter(|w| !known.contains(&pid(*w))).collect()
+}
+
+/// How often each window was asked for its icon. Most programs never had one, so there has to be an end to it. What is new
+/// since is asked like any other.
+#[derive(Default)]
+struct Asked(HashMap<isize, u8>);
+const TRIES: u8 = 8;
+impl Asked {
+    /// May this one be asked once more?
+    fn again(&mut self, w: isize) -> bool {
+        let n = self.0.entry(w).or_default();
+        let more = *n < TRIES;
+        *n += more as u8;
+        more
+    }
+    /// `windows` are all there are; the others are forgotten.
+    fn missing(&mut self, windows: Vec<isize>, icons: &[Icon], pid: impl Fn(isize) -> u32) -> Vec<isize> {
+        let there: HashSet<isize> = windows.iter().copied().collect();
+        self.0.retain(|w, _| there.contains(w));
+        without_icon(windows, icons, pid).into_iter().filter(|w| self.again(*w)).collect()
+    }
+}
+
+/// Keep the badge of a window, or take it away. Says whether anything changed.
+fn put_badge(all: &mut Badges, window: isize, image: Option<Pixels>) -> bool {
+    match image {
+        Some(p) if all.get(&window).is_some_and(|old| **old == p) => false,
+        Some(p) => {
+            all.insert(window, p.into());
+            true
+        }
+        None => all.remove(&window).is_some(),
+    }
+}
+
+/// Keep what a window says about its progress. Says whether anything changed that can be seen.
+fn put_progress(all: &mut HashMap<isize, Progress>, window: isize, m: u32, l: isize) -> bool {
+    let was = all.get(&window).copied();
+    let now = match (m, TBPFLAG(l as i32)) {
+        // A number alone starts it, too.
+        (DONE, _) => Some(Progress { percent: (l.clamp(0, WHOLE) * 100 / WHOLE) as u8, pace: was.map_or(Pace::Going, |p| p.pace) }),
+        (_, TBPF_NORMAL) => Some(Progress { percent: was.map_or(0, |p| p.percent), pace: Pace::Going }),
+        (_, TBPF_PAUSED) => Some(Progress { percent: was.map_or(100, |p| p.percent), pace: Pace::Paused }),
+        (_, TBPF_ERROR) => Some(Progress { percent: was.map_or(100, |p| p.percent), pace: Pace::Failed }),
+        // Finished, or at work without knowing for how long.
+        _ => None,
+    };
+    match now {
+        Some(p) => all.insert(window, p),
+        None => all.remove(&window),
+    };
+    was != now
+}
+
 struct Host {
     icons: Vec<Icon>,
+    badges: Badges,
+    progress: HashMap<isize, Progress>,
     post: Post<Event>,
+    restart: Restart,
+    asked: Asked,
+    /// How many of `CALLS` are over.
+    calls: usize,
 }
 thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -150,8 +382,19 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 fn explorer() -> Option<HWND> {
     crate::taskbar::explorer_bars().into_iter().next()
 }
+/// Explorer sends this to whichever window is called `Shell_TrayWnd` while it starts its taskbar.
+/// Forwarded with `SendMessage`, Explorer runs the startup inside our synchronous send and
+/// aborts; posted, Explorer handles it in its own loop, as it expects.
+const START_TASKBAR: u32 = 0x574;
 fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let Some(h) = explorer() else { return LRESULT(0) };
+    if m == START_TASKBAR {
+        let _ = unsafe { PostMessageW(Some(h), m, w, l) };
+        return LRESULT(0);
+    }
+    pass(h, m, w, l)
+}
+fn pass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let mut out = 0usize;
     unsafe {
         SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out));
@@ -159,14 +402,275 @@ fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(out as isize)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AppBarDataV2 {
+    size: u32,
+    hwnd: u32,
+    callback: u32,
+    edge: u32,
+    rect: RECT,
+    param: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AppBarMsg {
+    data: AppBarDataV2,
+    message: u32,
+    _pad0: u32,
+    shared: i64,
+    source_pid: u32,
+    _pad1: u32,
+}
+
+type FarProc = unsafe extern "system" fn() -> isize;
+type ShAllocSharedFn = unsafe extern "system" fn(*const c_void, u32, u32) -> *mut c_void;
+type ShLockSharedFn = unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
+type ShUnlockSharedFn = unsafe extern "system" fn(*mut c_void) -> BOOL;
+type ShFreeSharedFn = unsafe extern "system" fn(*mut c_void, u32) -> BOOL;
+
+struct ShShared {
+    alloc: ShAllocSharedFn,
+    lock: ShLockSharedFn,
+    unlock: ShUnlockSharedFn,
+    free: ShFreeSharedFn,
+}
+
+fn sh_shared() -> Option<&'static ShShared> {
+    static API: OnceLock<Option<ShShared>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let m = LoadLibraryExW(w!("shlwapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let alloc = std::mem::transmute::<FarProc, ShAllocSharedFn>(GetProcAddress(m, s!("SHAllocShared"))?);
+        let lock = std::mem::transmute::<FarProc, ShLockSharedFn>(GetProcAddress(m, s!("SHLockShared"))?);
+        let unlock = std::mem::transmute::<FarProc, ShUnlockSharedFn>(GetProcAddress(m, s!("SHUnlockShared"))?);
+        let free = std::mem::transmute::<FarProc, ShFreeSharedFn>(GetProcAddress(m, s!("SHFreeShared"))?);
+        Some(ShShared { alloc, lock, unlock, free })
+    })
+    .as_ref()
+}
+
+fn appbar_needs_remarshal(cb_data: u32, msg: &AppBarMsg) -> bool {
+    cb_data as usize == size_of::<AppBarMsg>() && msg.data.size as usize == size_of::<AppBarDataV2>() && msg.shared != 0 && msg.source_pid != 0
+}
+
+/// Explorer's taskbar is set to hide itself while ours is there, but it never comes back at the edge. Told that it waits
+/// there, Windows Terminal leaves a gap for it when maximised. Bars of other programs that hide are a different matter.
+unsafe fn answer_appbar(w: WPARAM, c: &COPYDATASTRUCT) -> LRESULT {
+    let answer = unsafe { forward_appbar(w, c) };
+    let about_hiding = !c.lpData.is_null() && c.cbData as usize == size_of::<AppBarMsg>() && {
+        let msg = unsafe { std::ptr::read_unaligned(c.lpData as *const AppBarMsg) };
+        matches!(msg.message, ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX)
+    };
+    if about_hiding && answer.0 != 0 && crate::taskbar::hidden() && names(answer, &crate::taskbar::explorer_bars()) {
+        return LRESULT(0);
+    }
+    answer
+}
+/// Is a window among these? Only the lower half of a handle counts, and an answer may bring no more along.
+fn names(answer: LRESULT, bars: &[HWND]) -> bool {
+    bars.iter().any(|b| id(*b) as u32 == answer.0 as u32)
+}
+
+/// `SHAppBarMessage` allocates its shared `APPBARDATA` block for whichever process owns the
+/// topmost `Shell_TrayWnd` (us). Re-allocate it for Explorer's process before forwarding so
+/// in-process, elevated, and third-party AppBar calls (`ABM_QUERYPOS`, `ABM_SETPOS`, etc.) all
+/// succeed and receive Explorer's updated rectangle back.
+unsafe fn forward_appbar(w: WPARAM, c: &COPYDATASTRUCT) -> LRESULT {
+    let raw = || forward(WM_COPYDATA, w, LPARAM(c as *const _ as isize));
+    if c.lpData.is_null() || c.cbData as usize != size_of::<AppBarMsg>() {
+        return raw();
+    }
+    let mut msg = unsafe { std::ptr::read_unaligned(c.lpData as *const AppBarMsg) };
+    if !appbar_needs_remarshal(c.cbData, &msg) {
+        return raw();
+    }
+    let (Some(eh), Some(sh)) = (explorer(), sh_shared()) else {
+        return raw();
+    };
+    let mut explorer_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(eh, Some(&mut explorer_pid)) };
+    if explorer_pid == 0 {
+        return raw();
+    }
+    let old = unsafe { (sh.lock)(msg.shared as *mut c_void, msg.source_pid) };
+    if old.is_null() {
+        return raw();
+    }
+    let new_h = unsafe { (sh.alloc)(old, size_of::<AppBarDataV2>() as u32, explorer_pid) };
+    if new_h.is_null() {
+        unsafe {
+            let _ = (sh.unlock)(old);
+        }
+        return raw();
+    }
+    msg.shared = new_h as isize as i64;
+    msg.source_pid = explorer_pid;
+    let fwd = COPYDATASTRUCT { dwData: c.dwData, cbData: size_of::<AppBarMsg>() as u32, lpData: &mut msg as *mut _ as *mut c_void };
+    let mut out = 0usize;
+    let sent = unsafe { SendMessageTimeoutW(eh, WM_COPYDATA, w, LPARAM(&fwd as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out)) };
+    if sent.0 != 0 {
+        let back = unsafe { (sh.lock)(new_h, explorer_pid) };
+        if !back.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(back as *const u8, old as *mut u8, size_of::<AppBarDataV2>());
+                let _ = (sh.unlock)(back);
+            }
+        }
+    }
+    unsafe {
+        let _ = (sh.free)(new_h, explorer_pid);
+        let _ = (sh.unlock)(old);
+    }
+    LRESULT(out as isize)
+}
+
+/// Programs look on the first taskbar for the window that keeps the list of tasks. Without it `ITaskbarList` refuses to
+/// work at all, which some programs do not survive.
+const TASKS: PCWSTR = w!("TaskbandHWND");
+/// Where the one of Explorer is noted on its taskbar while ours takes its place.
+const REAL: PCWSTR = w!("Smooth.Tasks");
+/// The class of ours, and the window itself.
+const OURS: &str = "SmoothTasks";
+static LIST: AtomicIsize = AtomicIsize::new(0);
+/// `ITaskbarList3::SetOverlayIcon`: a window and its icon. Like the icons themselves, not documented.
+const OVERLAY: u32 = WM_USER + 79;
+/// How far it is, out of `WHOLE`, and how it is going (`SetProgressValue`, `SetProgressState`).
+const DONE: u32 = WM_USER + 64;
+const PACE: u32 = WM_USER + 65;
+const WHOLE: isize = 65534;
+
+/// A list of tasks that is there and not ours, nor that of a copy before.
+unsafe fn foreign(h: HANDLE) -> Option<HWND> {
+    let h = HWND(h.0);
+    (unsafe { IsWindow(Some(h)) }.as_bool() && crate::wins::class(h) != OURS).then_some(h)
+}
+unsafe fn noted(bar: HWND) -> Option<HWND> {
+    unsafe { foreign(GetPropW(bar, REAL)) }
+}
+/// Explorer's own list of tasks. It has a new one whenever it starts again.
+fn real_tasks() -> Option<HWND> {
+    thread_local!(static KNOWN: Cell<isize> = const { Cell::new(0) });
+    let known = hwnd(KNOWN.get());
+    unsafe {
+        if IsWindow(Some(known)).as_bool() {
+            return Some(known);
+        }
+        let bar = explorer()?;
+        let real = noted(bar).or_else(|| foreign(GetPropW(bar, TASKS)))?;
+        KNOWN.set(id(real));
+        Some(real)
+    }
+}
+/// Explorer can lift its taskbar to where no other program may follow, and then it is the first one that programs find.
+/// So it names our list of tasks as well. What it had is noted beside it, for whoever has to put it back.
+unsafe fn stand_in(ours: isize) {
+    unsafe {
+        let Some(bar) = explorer().filter(|_| ours != 0) else { return };
+        let now = GetPropW(bar, TASKS);
+        if now.0 as isize == ours {
+            return;
+        }
+        if let Some(real) = foreign(now) {
+            let _ = SetPropW(bar, REAL, Some(HANDLE(real.0)));
+        }
+        if noted(bar).is_some() {
+            let _ = SetPropW(bar, TASKS, Some(HANDLE(ours as _)));
+        }
+    }
+}
+/// Give Explorer its own list of tasks back. Safe to call at any time, from any process.
+pub fn return_tasks() {
+    unsafe {
+        let Some(bar) = explorer() else { return };
+        if let Some(real) = noted(bar).filter(|_| foreign(GetPropW(bar, TASKS)).is_none()) {
+            let _ = SetPropW(bar, TASKS, Some(HANDLE(real.0)));
+        }
+        let _ = RemovePropW(bar, REAL);
+    }
+}
+
+/// Stands in for Explorer's list of tasks: looks at the badges and passes everything on, so Explorer has them too.
+unsafe extern "system" fn tasks_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m < WM_USER {
+        return unsafe { DefWindowProcW(h, m, w, l) };
+    }
+    if let DONE | PACE = m {
+        let news = HOST.with_borrow_mut(|host| {
+            let host = host.as_mut()?;
+            put_progress(&mut host.progress, w.0 as isize, m, l.0).then(|| (host.post.clone(), host.progress.clone()))
+        });
+        if let Some((post, all)) = news {
+            post(Event::Progress(all));
+        }
+    }
+    if m == OVERLAY {
+        // The icon belongs to the program and may be gone once it has its answer.
+        let image = if l.0 != 0 && badges_wanted() { image::from_hicon(HICON(l.0 as _)) } else { None };
+        badges(|all| put_badge(all, w.0 as isize, image));
+    }
+    real_tasks().map_or(LRESULT(0), |real| pass(real, m, w, l))
+}
+/// Change them, and tell if anything did.
+fn badges(change: impl FnOnce(&mut Badges) -> bool) {
+    let news = HOST.with_borrow_mut(|host| {
+        let host = host.as_mut()?;
+        change(&mut host.badges).then(|| (host.post.clone(), host.badges.clone()))
+    });
+    if let Some((post, all)) = news {
+        post(Event::Badges(all));
+    }
+}
+/// "Show badges on taskbar apps" in the settings of Windows.
+pub(crate) fn badges_wanted() -> bool {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    crate::util::reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarBadges") != Some(0)
+}
+
 const RAISE: usize = 1;
+const CALL: usize = 2;
+/// Not every program hears the first call, above all while Windows is still starting. Seconds between the ones after it.
+const CALLS: [u32; 3] = [3, 12, 40];
+/// Somebody looks at the icons, and one may be missing.
+const LOOK: usize = 3;
+
+/// Windows of other programs that may have an icon. Many keep it in a window that only takes messages, which no broadcast
+/// reaches. Explorer has none that we would miss.
+fn owners() -> Vec<isize> {
+    let mut all = crate::wins::all();
+    let mut last = None;
+    while let Ok(h) = unsafe { FindWindowExW(Some(HWND_MESSAGE), last, None, None) } {
+        all.push(h);
+        last = Some(h);
+        // The order can change while we walk through it.
+        if all.len() > 20_000 {
+            break;
+        }
+    }
+    let shell = explorer().map(crate::wins::pid);
+    all.into_iter().filter(|h| Some(crate::wins::pid(*h)) != shell).map(id).collect()
+}
+/// Ask programs to add their icon again. Posted, so one that hangs cannot hold us up.
+fn call(owners: Vec<isize>) {
+    let created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    for w in owners {
+        let _ = unsafe { PostMessageW(Some(hwnd(w)), created, WPARAM(0), LPARAM(0)) };
+    }
+}
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
             WM_COPYDATA => {
                 let c = &*(l.0 as *const COPYDATASTRUCT);
-                let through = forward(m, w, l);
+                if c.dwData == 3 && !c.lpData.is_null() {
+                    let bytes = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
+                    let look = |i: &Mutex<Option<Located>>| i.lock().unwrap().as_ref().and_then(|i| whereabouts(bytes, i));
+                    if let Some(at) = look(&HOVERED).or_else(|| look(&CLICKED)) {
+                        return LRESULT(at);
+                    }
+                }
+                let through = if c.dwData == 0 { answer_appbar(w, c) } else { forward(m, w, l) };
                 if c.dwData != 1 || c.lpData.is_null() {
                     return through;
                 }
@@ -174,40 +678,99 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let Some(r) = parse(bytes) else { return through };
                 let mut ok = through;
                 let mut events = vec![];
+                let mut ask = vec![];
                 HOST.with_borrow_mut(|host| {
                     let Some(host) = host else { return };
-                    match apply(&mut host.icons, &r, |i| image::from_hicon(HICON(i as _))) {
+                    let image = |i| image::from_hicon(HICON(i as _));
+                    match apply(&mut host.icons, &r, image, |i| host.restart.remember(&i, window_pid)) {
                         Some(changed) => {
                             ok = LRESULT(1);
                             if changed {
                                 events.push((host.post.clone(), Event::Icons(host.icons.clone())));
                             }
                         }
-                        None => ok = LRESULT(0),
+                        // Explorer knows this icon, so it is a real one that we missed. Its program hears that there is none, and
+                        // may add it in the proper way, with all we cannot learn from a change.
+                        None if r.what == MODIFY && through.0 != 0 => {
+                            ok = LRESULT(0);
+                            if adopt(&mut host.icons, &r, image) {
+                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
+                            }
+                            if host.asked.again(r.hwnd) {
+                                ask.push(r.hwnd);
+                            }
+                        }
+                        None => {}
                     }
                     if r.what <= MODIFY && r.flags & NIF_INFO.0 != 0 && !r.info.is_empty() {
-                        events.push((host.post.clone(), Event::Balloon { hwnd: r.hwnd, title: r.title.clone(), body: r.info.clone() }));
+                        let icon = host.icons.iter().find(|i| i.matches(r.named(), r.hwnd, r.uid)).cloned();
+                        // Without a window, it is the one that came with the icon.
+                        let hwnd = if r.hwnd != 0 { r.hwnd } else { icon.as_ref().map_or(0, |i| i.hwnd) };
+                        events.push((host.post.clone(), Event::Balloon { hwnd, title: r.title.clone(), body: r.info.clone(), icon }));
                     }
                 });
                 for (p, e) in events {
                     p(e);
                 }
+                call(ask);
                 ok
             }
+            WM_TIMER if w.0 == CALL => {
+                let windows = owners();
+                let ask = HOST.with_borrow_mut(|host| {
+                    let host = host.as_mut()?;
+                    host.calls += 1;
+                    let _ = match CALLS.get(host.calls) {
+                        Some(s) => SetTimer(Some(h), CALL, s * 1000, None) != 0,
+                        None => KillTimer(Some(h), CALL).is_ok(),
+                    };
+                    Some(host.asked.missing(windows, &host.icons, window_pid))
+                });
+                call(ask.unwrap_or_default());
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == LOOK => {
+                let windows = owners();
+                call(HOST.with_borrow_mut(|host| host.as_mut().map(|host| host.asked.missing(windows, &host.icons, window_pid))).unwrap_or_default());
+                LRESULT(0)
+            }
             WM_TIMER => {
+                let bar = explorer().map_or(0, id);
+                // A new Explorer has a new list.
+                stand_in(LIST.load(Relaxed));
+                badges(|all| {
+                    let n = all.len();
+                    all.retain(|w, _| crate::wins::exists(*w));
+                    n != all.len()
+                });
+                HOST.with_borrow_mut(|host| host.iter_mut().for_each(|host| host.progress.retain(|w, _| crate::wins::exists(*w))));
                 // Explorer raises its own window now and then; whoever is in front gets the icons.
-                if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h) {
+                let mut first = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+                let mut back = false;
+                if first.is_some_and(|f| f != h) {
                     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    first = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+                    back = first == Some(h);
                 }
+                let mut ask = vec![];
                 let dead = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
                     let n = host.icons.len();
                     host.icons.retain(|i| IsWindow(Some(hwnd(i.hwnd))).as_bool());
+                    if bar != host.restart.bar {
+                        host.asked = Asked::default();
+                    }
+                    ask = host.restart.tick(bar, first == Some(h), &host.icons, window_pid);
+                    if back {
+                        let more = host.asked.missing(owners(), &host.icons, window_pid);
+                        ask.extend(more.into_iter().filter(|w| !ask.contains(w)).collect::<Vec<_>>());
+                    }
                     (n != host.icons.len()).then(|| (host.post.clone(), host.icons.clone()))
                 });
                 if let Some((p, i)) = dead {
                     p(Event::Icons(i));
                 }
+                call(ask);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -215,6 +778,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 LRESULT(0)
             }
             WM_DESTROY => {
+                return_tasks();
+                let _ = RemovePropW(h, TASKS);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -234,23 +799,62 @@ pub fn start(post: Post<Event>) {
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
-        HOST.set(Some(Host { icons: vec![], post }));
+        HOST.set(Some(Host { icons: vec![], badges: Badges::new(), progress: HashMap::new(), post, restart: Restart::default(), asked: Asked::default(), calls: 0 }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
-        // Programs running as administrator are allowed to talk to us, and so are the ones below.
-        let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
+        // Programs running as administrator are allowed to talk to us, and so are the ones below. If it is us who run as
+        // administrator, the one below is Explorer, with what it tells its own taskbar.
+        let open = |h| {
+            for m in [WM_COPYDATA].into_iter().chain(WM_USER..WM_USER + 1024) {
+                let _ = ChangeWindowMessageFilterEx(h, m, MSGFLT_ALLOW, None);
+            }
+        };
+        open(h);
+        let class = HSTRING::from(OURS);
+        let wc = WNDCLASSW { lpfnWndProc: Some(tasks_proc), hInstance: hi.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
+        RegisterClassW(&wc);
+        let tasks = CreateWindowExW(Default::default(), &class, None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi.into()), None).ok();
+        if let Some(t) = tasks {
+            open(t);
+            LIST.store(id(t), Relaxed);
+            stand_in(id(t));
+        }
+        if let Some(t) = tasks.or_else(real_tasks) {
+            let _ = SetPropW(h, TASKS, Some(HANDLE(t.0)));
+        }
+        let bar = explorer().map_or(0, id);
+        HOST.with_borrow_mut(|host| {
+            if let Some(host) = host {
+                host.restart.bar = bar;
+            }
+        });
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         WINDOW.store(id(h), Relaxed);
         SetTimer(Some(h), RAISE, 2000, None);
         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+        // And for their badges. Some set them again when they hear of a new button, others wait until theirs changes.
+        let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarButtonCreated")), WPARAM(0), LPARAM(0));
+        SetTimer(Some(h), CALL, CALLS[0] * 1000, None);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);
         }
+        if let Some(t) = tasks {
+            LIST.store(0, Relaxed);
+            let _ = DestroyWindow(t);
+        }
+        let _ = UnregisterClassW(&class, Some(hi.into()));
         WINDOW.store(0, Relaxed);
         let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
     });
+}
+/// Ask the programs without an icon once more, as long as they were not asked too often already.
+pub fn ask_again() {
+    let h = WINDOW.load(Relaxed);
+    if h != 0 {
+        let _ = unsafe { PostMessageW(Some(hwnd(h)), WM_TIMER, WPARAM(LOOK), LPARAM(0)) };
+    }
 }
 pub fn stop() {
     let h = WINDOW.load(Relaxed);
@@ -276,20 +880,85 @@ pub enum Click {
     Middle,
 }
 
-/// Tell the icon's owner it was clicked at a point on screen.
-pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
+/// How the icon's owner is told what happened to it, which depends on the version it asked for.
+fn wording(i: &Icon, msg: u32, x: i32, y: i32) -> (WPARAM, LPARAM) {
+    if i.version >= 4 {
+        (WPARAM(((y as u16 as usize) << 16) | x as u16 as usize), LPARAM(((i.uid << 16) | msg) as isize))
+    } else {
+        (WPARAM(i.uid as usize), LPARAM(msg as isize))
+    }
+}
+fn tell(i: &Icon, msg: u32, x: i32, y: i32) {
+    let (w, l) = wording(i, msg, x, y);
+    let _ = unsafe { SendNotifyMessageW(hwnd(i.hwnd), i.callback, w, l) };
+}
+fn reachable(i: &Icon) -> bool {
+    i.callback != 0 && crate::wins::exists(i.hwnd)
+}
+/// Tell the icon's owner that its message was clicked. False if there is nobody to tell.
+pub fn balloon_clicked(i: &Icon) -> bool {
+    let there = reachable(i);
+    if there {
+        let (x, y) = crate::util::cursor();
+        let _ = unsafe { AllowSetForegroundWindow(owner_pid(i)) };
+        tell(i, NIN_BALLOONUSERCLICK, x, y);
+    }
+    there
+}
+
+/// The icon under the pointer. Some programs show more than a tooltip then, and look only at that moment how things are.
+#[derive(Default)]
+pub struct Hover {
+    /// With the place of the pointer, and whether it has rested there.
+    over: Option<(Icon, (i32, i32), bool)>,
+}
+impl Hover {
+    pub fn to(&mut self, i: &Icon, x: i32, y: i32, place: RECT) {
+        // The picture, the text and the place in the list may change meanwhile.
+        let same = |o: &Icon| (o.hwnd, o.uid, o.guid, o.callback, o.version) == (i.hwnd, i.uid, i.guid, i.callback, i.version);
+        if !self.over.as_ref().is_some_and(|o| same(&o.0)) {
+            self.end();
+            if !reachable(i) {
+                return;
+            }
+            self.over = Some((i.clone(), (i32::MIN, 0), false));
+        }
+        let Some((_, at, _)) = &mut self.over else { return };
+        // Known before the owner hears of the pointer, since it may ask at once.
+        *HOVERED.lock().unwrap() = Some(Located::new(i, place));
+        if std::mem::replace(at, (x, y)) != (x, y) {
+            tell(i, WM_MOUSEMOVE, x, y);
+        }
+    }
+    /// The pointer has rested there for as long as it takes to show a tooltip.
+    pub fn rest(&mut self) {
+        if let Some((i, (x, y), rested @ false)) = &mut self.over {
+            *rested = true;
+            tell(i, WM_MOUSEHOVER, *x, *y);
+            if i.version >= 4 {
+                tell(i, NIN_POPUPOPEN, *x, *y);
+            }
+        }
+    }
+    pub fn end(&mut self) {
+        let Some((i, (x, y), rested)) = self.over.take() else { return };
+        *HOVERED.lock().unwrap() = None;
+        tell(&i, WM_MOUSELEAVE, x, y);
+        if rested && i.version >= 4 {
+            tell(&i, NIN_POPUPCLOSE, x, y);
+        }
+    }
+}
+
+/// Tell the icon's owner it was clicked at a point on screen. `place`: where the icon itself is.
+pub fn click(i: &Icon, c: Click, x: i32, y: i32, place: RECT) {
     unsafe {
-        if i.callback == 0 || !IsWindow(Some(hwnd(i.hwnd))).as_bool() {
+        if !reachable(i) {
             return;
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid));
-        let _ = AllowSetForegroundWindow(pid);
-        let modern = i.version >= 4;
-        let send = |msg: u32| {
-            let (w, l) = if modern { (((y as u16 as usize) << 16) | x as u16 as usize, ((i.uid << 16) | msg) as isize) } else { (i.uid as usize, msg as isize) };
-            let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l));
-        };
+        *CLICKED.lock().unwrap() = Some(Located::new(i, place));
+        let _ = AllowSetForegroundWindow(owner_pid(i));
+        let send = |msg| tell(i, msg, x, y);
         send(WM_MOUSEMOVE);
         match c {
             Click::Left => {
@@ -317,10 +986,11 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
         }
     }
 }
+pub fn window_pid(w: isize) -> u32 {
+    crate::wins::pid(hwnd(w))
+}
 pub fn owner_pid(i: &Icon) -> u32 {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid)) };
-    pid
+    window_pid(i.hwnd)
 }
 pub fn double_click_time() -> std::time::Duration {
     std::time::Duration::from_millis(unsafe { GetDoubleClickTime() } as u64)
@@ -346,13 +1016,35 @@ mod tests {
     #[test]
     fn life_of_an_icon() {
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, drop);
         assert_eq!(go(&mut l, wire(MODIFY, 7, 5, "x")), None, "changing an unknown icon fails");
         assert_eq!(go(&mut l, wire(ADD, 7, 5, "Zażółć")), Some(true));
         assert_eq!((l[0].tip.as_str(), l[0].hwnd, l[0].callback), ("Zażółć", -256, 1234));
         assert_eq!(go(&mut l, wire(MODIFY, 7, 4, "Zażółć")), Some(false), "same tip, nothing to redraw");
+        let mut version = wire(SETVERSION, 7, 0, "");
+        version[8 + 800] = 4;
+        assert_eq!(go(&mut l, version.clone()), Some(true), "clicks are sent differently now");
+        assert_eq!((l[0].version, go(&mut l, version)), (4, Some(false)));
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
+    }
+    /// Its program was there before us, and only ever changes it.
+    #[test]
+    fn a_change_that_says_everything_brings_the_icon() {
+        let mut l = vec![];
+        let go = |l: &mut Vec<Icon>, flags| adopt(l, &parse(&wire(MODIFY, 7, flags, "x")).unwrap(), |_| None);
+        assert!(!go(&mut l, NIF_TIP.0 | NIF_MESSAGE.0), "no picture");
+        assert!(!go(&mut l, NIF_TIP.0 | NIF_ICON.0), "nobody to tell about clicks");
+        assert!(l.is_empty());
+        assert!(go(&mut l, 7));
+        assert_eq!((l[0].uid, l[0].callback, l[0].tip.as_str()), (7, 1234, "x"));
+        assert_eq!(apply(&mut l, &parse(&wire(ADD, 7, 7, "x")).unwrap(), |_| None, drop), Some(false), "added properly later, it stays one icon");
+    }
+    #[test]
+    fn a_click_is_told_in_the_way_that_was_asked_for() {
+        let icon = |version| Icon { uid: 7, version, ..Default::default() };
+        assert_eq!(wording(&icon(3), NIN_BALLOONUSERCLICK, 5, 6), (WPARAM(7), LPARAM(0x405)));
+        assert_eq!(wording(&icon(4), NIN_BALLOONUSERCLICK, 5, -1), (WPARAM(0xFFFF_0005), LPARAM(0x7_0405)));
     }
     /// As Proton VPN does it: the window comes with the icon and is left out afterwards.
     #[test]
@@ -367,15 +1059,212 @@ mod tests {
             b
         };
         let mut l = vec![];
-        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, drop);
         assert_eq!(go(&mut l, named(ADD, 67296, NIS_HIDDEN.0)), Some(true));
+        let key = l[0].pin_key.clone();
         assert_eq!(go(&mut l, named(MODIFY, 0, 0)), Some(true), "it comes out of hiding");
         assert_eq!((l.len(), l[0].hwnd, l[0].hidden), (1, 67296, false));
+        go(&mut l, named(DELETE, 67296, 0));
+        go(&mut l, named(ADD, 72951, 0));
+        assert_eq!(l[0].pin_key, key);
+    }
+    #[test]
+    fn an_icon_by_number_leaves_the_one_by_guid_alone() {
+        let mut l = vec![];
+        let go = |l: &mut Vec<Icon>, what: u32, guid: u128, tip: &str| {
+            let flags = NIF_TIP.0 | if guid != 0 { NIF_GUID.0 } else { 0 };
+            apply(l, &Request { guid, ..parse(&wire(what, 7, flags, tip)).unwrap() }, |_| None, drop)
+        };
+        go(&mut l, ADD, 5, "Named");
+        go(&mut l, MODIFY, 0, "Renamed");
+        assert_eq!((l.len(), l[0].tip.as_str()), (1, "Renamed"), "it left out the GUID");
+        go(&mut l, ADD, 0, "Numbered");
+        assert_eq!(l.len(), 2);
+        go(&mut l, DELETE, 0, "");
+        assert_eq!((l.len(), l[0].tip.as_str()), (1, "Renamed"));
+    }
+    #[test]
+    fn ask_once_for_an_icon_that_went_to_explorer() {
+        let mut restart = Restart { bar: 10, ..Default::default() };
+        let owner = |h| if h == 42 { 7 } else { 0 };
+        let icon = Icon { hwnd: 42, guid: 123, image: Some(Pixels { w: 1, h: 1, bgra: vec![0; 4] }.into()), ..Default::default() };
+        let mut list = vec![icon.clone()];
+        let mut delete = parse(&wire(DELETE, 0, NIF_GUID.0, "")).unwrap();
+        delete.hwnd = 0;
+        delete.guid = 123;
+        // The old bar is gone, but we haven't had a timer tick yet.
+        assert_eq!(apply(&mut list, &delete, |_| None, |i| restart.remember(&i, owner)), Some(true));
+        assert!(list.is_empty());
+        assert_eq!(restart.removed.len(), 1);
+        assert!(restart.tick(0, true, &list, owner).is_empty());
+        assert!(restart.tick(0, true, &list, owner).is_empty());
+        assert!(restart.tick(11, false, &list, owner).is_empty());
+        restart.remember(&Icon { guid: 456, ..icon }, owner);
+        assert!(restart.tick(12, false, &list, owner).is_empty());
+        assert!(restart.tick(12, true, &list, owner).is_empty());
+        assert_eq!(restart.tick(12, true, &list, owner), [42], "one message even for two icons");
+        assert!(restart.tick(12, true, &list, owner).is_empty());
+    }
+    #[test]
+    fn ask_again_only_who_has_no_icon() {
+        // Two windows each of a program whose icon came and one whose icon did not, and one of our own.
+        let owner = |h| match h {
+            1 | 2 => 7,
+            3 | 4 => 8,
+            _ => std::process::id(),
+        };
+        let icon = Icon { hwnd: 2, ..Default::default() };
+        assert_eq!(without_icon(1..=5, &[icon], owner), [3, 4]);
+        assert_eq!(without_icon(1..=5, &[], owner), [1, 2, 3, 4]);
+    }
+    #[test]
+    fn nobody_is_asked_for_an_icon_forever() {
+        let mut asked = Asked::default();
+        let owner = |h| h as u32 + 1_000_000;
+        for _ in 0..TRIES {
+            assert_eq!(asked.missing(vec![1, 2], &[], owner), [1, 2]);
+        }
+        assert!(asked.missing(vec![1, 2], &[], owner).is_empty());
+        assert_eq!(asked.missing(vec![2, 3], &[], owner), [3], "a program that has just started");
+        assert_eq!(asked.missing(vec![1, 2], &[], owner), [1], "another window by the same name");
+    }
+    #[test]
+    fn skip_normal_deletes_returned_icons_and_reused_windows() {
+        let mut restart = Restart { bar: 10, ..Default::default() };
+        let icon = Icon { hwnd: 42, guid: 123, image: Some(Pixels { w: 1, h: 1, bgra: vec![0; 4] }.into()), ..Default::default() };
+        restart.remember(&icon, |_| 7);
+        assert!(restart.removed.is_empty(), "old taskbar still alive");
+        let owner = |h| if h == 10 { 0 } else { 7 };
+        restart.remember(&icon, owner);
+        restart.remember(&Icon { hwnd: 43, guid: 0, ..icon.clone() }, owner);
+        assert_eq!(restart.removed.len(), 2);
+        let list = [Icon { hwnd: 44, ..icon }];
+        for _ in 0..3 {
+            assert!(restart.tick(11, true, &list, |h| if h == 43 { 8 } else { 7 }).is_empty());
+        }
+        assert!(restart.removed.is_empty());
+    }
+    #[test]
+    fn a_program_learns_where_its_icon_was_clicked() {
+        let ask = |what: u32, window: u32, uid: u32, guid: u128| {
+            let mut b: Vec<u8> = [0x3475_3423, what, 40, 0, window, uid].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            b.extend(guid.to_le_bytes());
+            b
+        };
+        // On a screen to the left of the main one.
+        let mut i = Located { hwnd: -256, uid: 7, guid: 0, place: RECT { left: -300, top: 1030, right: -268, bottom: 1062 } };
+        let pair = |v: Option<isize>| v.map(|v| (v as i16, (v >> 16) as i16));
+        assert_eq!(pair(whereabouts(&ask(1, 0xFFFF_FF00, 7, 0), &i)), Some((-300, 1030)));
+        assert_eq!(pair(whereabouts(&ask(2, 0xFFFF_FF00, 7, 0), &i)), Some((32, 32)), "the size and not the other corner");
+        assert_eq!(whereabouts(&ask(1, 0xFFFF_FF00, 8, 0), &i), None, "another icon");
+        assert_eq!(whereabouts(&ask(1, 0, 0, 5), &i), None);
+        i.guid = 5;
+        assert_eq!(pair(whereabouts(&ask(1, 0, 0, 5), &i)), Some((-300, 1030)));
+        assert_eq!(whereabouts(&ask(1, 0, 0, 5)[..30], &i), None);
+        assert_eq!(whereabouts(&[], &i), None);
+    }
+    #[test]
+    fn a_blinking_icon_keeps_its_place() {
+        let mut l = vec![];
+        let mut go = |what, hicon| {
+            let r = Request { hicon, ..parse(&wire(what, 7, NIF_ICON.0, "")).unwrap() };
+            apply(&mut l, &r, |i| (i != 0).then(|| Pixels { w: 1, h: 1, bgra: vec![255; 4] }), drop);
+            (l[0].available(), l[0].image.as_ref().map(|p| p.bgra[0]))
+        };
+        assert_eq!(go(ADD, 0), (false, None));
+        assert_eq!(go(MODIFY, 1), (true, Some(255)));
+        assert_eq!(go(MODIFY, 0), (true, Some(0)));
+        assert_eq!(go(MODIFY, 1), (true, Some(255)));
+    }
+    #[test]
+    fn an_icon_hears_of_the_pointer() {
+        const CALLBACK: u32 = WM_APP + 8;
+        thread_local!(static GOT: RefCell<Vec<(usize, isize)>> = const { RefCell::new(vec![]) });
+        unsafe extern "system" fn hear(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if m == CALLBACK {
+                GOT.with_borrow_mut(|v| v.push((w.0, l.0 & 0xFFFF)));
+            }
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let h = unsafe {
+            let wc = WNDCLASSW { lpfnWndProc: Some(hear), lpszClassName: w!("SmoothTrayTest"), ..Default::default() };
+            RegisterClassW(&wc);
+            CreateWindowExW(Default::default(), wc.lpszClassName, None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap()
+        };
+        let mut i = Icon { hwnd: id(h), callback: CALLBACK, uid: 3, version: 4, ..Default::default() };
+        let mut hover = Hover::default();
+        let place = RECT { left: -40, ..Default::default() };
+        hover.to(&i, -30, 20, place);
+        assert_eq!(HOVERED.lock().unwrap().as_ref().map(|l| l.place), Some(place));
+        i.tip = "new".into();
+        hover.to(&i, -30, 20, place);
+        hover.rest();
+        hover.rest();
+        hover.end();
+        hover.end();
+        assert!(HOVERED.lock().unwrap().is_none());
+        i.version = 0;
+        hover.to(&i, 5, 6, place);
+        hover.rest();
+        hover.end();
+        let _ = unsafe { DestroyWindow(h) };
+        let got = GOT.take();
+        assert_eq!(got[0], (0x0014_FFE2, WM_MOUSEMOVE as isize));
+        let said: Vec<u32> = got.iter().map(|g| g.1 as u32).collect();
+        assert_eq!(said, [WM_MOUSEMOVE, WM_MOUSEHOVER, NIN_POPUPOPEN, WM_MOUSELEAVE, NIN_POPUPCLOSE, WM_MOUSEMOVE, WM_MOUSEHOVER, WM_MOUSELEAVE]);
+        assert_eq!(got[5].0, 3);
+    }
+    #[test]
+    fn badges_come_change_and_go() {
+        let mut all = Badges::new();
+        let number = |n: u8| Some(Pixels { w: 1, h: 1, bgra: vec![n; 4] });
+        assert!(!put_badge(&mut all, 7, None), "there was none");
+        assert!(put_badge(&mut all, 7, number(1)));
+        assert!(!put_badge(&mut all, 7, number(1)), "the same one again, nothing to draw");
+        assert!(put_badge(&mut all, 7, number(2)) && all[&7].bgra[0] == 2);
+        assert!(put_badge(&mut all, 7, None) && all.is_empty());
+    }
+    #[test]
+    fn progress_grows_pauses_and_ends() {
+        let mut all = HashMap::new();
+        let mut go = |m, l| (put_progress(&mut all, 7, m, l), all.get(&7).map(|p| (p.percent, p.pace)));
+        assert_eq!(go(PACE, TBPF_INDETERMINATE.0 as isize), (false, None), "no number to show");
+        assert_eq!(go(DONE, WHOLE / 2), (true, Some((50, Pace::Going))));
+        assert_eq!(go(DONE, WHOLE / 2 + 1), (false, Some((50, Pace::Going))), "less than one per cent more");
+        assert_eq!(go(PACE, TBPF_PAUSED.0 as isize), (true, Some((50, Pace::Paused))));
+        assert_eq!(go(DONE, WHOLE * 9), (true, Some((100, Pace::Paused))));
+        assert_eq!(go(PACE, 0), (true, None));
     }
     #[test]
     fn rubbish_is_refused() {
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&[1; 40]), None);
         assert!(parse(&wire(ADD, 1, 0, "a")[..40]).is_some_and(|r| r.tip.is_empty()));
+    }
+    #[test]
+    fn only_the_hidden_taskbar_is_no_bar_that_waits() {
+        let bars = [hwnd(0x1_04D2), hwnd(-0x7FFF_FF00)];
+        assert!(names(LRESULT(0x1_04D2), &bars));
+        assert!(names(LRESULT(0x8000_0100), &bars), "without the sign");
+        assert!(!names(LRESULT(0x1_04D3), &bars), "the bar of another program");
+        assert!(!names(LRESULT(0x1_04D2), &[]));
+    }
+    #[test]
+    fn appbar_wire_layout_matches_windows() {
+        assert_eq!(size_of::<AppBarDataV2>(), 40);
+        assert_eq!(size_of::<AppBarMsg>(), 64);
+        assert_eq!(std::mem::offset_of!(AppBarDataV2, rect), 16);
+        assert_eq!(std::mem::offset_of!(AppBarMsg, message), 40);
+        assert_eq!(std::mem::offset_of!(AppBarMsg, shared), 48);
+        assert_eq!(std::mem::offset_of!(AppBarMsg, source_pid), 56);
+        let mut msg =
+            AppBarMsg { data: AppBarDataV2 { size: 40, hwnd: 1, callback: 0, edge: 3, rect: RECT::default(), param: 0 }, message: ABM_SETPOS, _pad0: 0, shared: 0x1234, source_pid: 42, _pad1: 0 };
+        assert!(appbar_needs_remarshal(64, &msg));
+        assert!(!appbar_needs_remarshal(32, &msg));
+        msg.shared = 0;
+        assert!(!appbar_needs_remarshal(64, &msg));
+        msg.shared = 0x1234;
+        msg.data.size = 48;
+        assert!(!appbar_needs_remarshal(64, &msg));
     }
 }
