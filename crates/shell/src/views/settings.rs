@@ -411,6 +411,9 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "pill.progress",
             "pill.player",
             "pill.lyrics",
+            "bar.dynamic_island",
+            "bar.voice_pill",
+            "bar.mouse_battery",
             "home.new_songs",
         ],
         Page::Apps => &[
@@ -485,7 +488,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
-        Page::About => &["general.updates"],
+        Page::About => &["general.updates", "general.debug_log"],
     }
 }
 /// What starts over with a page and what that is called. With About it is everything that is on a page.
@@ -1463,6 +1466,7 @@ mod tests {
             "feeds.calendars",
             "ai.sources",
             "ai.accounts",
+            "widgets",
         ];
         let on_pages = reset(Page::About).1;
         let mut all: Vec<&str> = on_pages.iter().chain(&stays).copied().collect();
@@ -1470,7 +1474,12 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0] != w[1]), "twice: {all:?}");
         let first = serde_json::to_value(Config::default()).unwrap();
         for (section, keys) in first.as_object().unwrap() {
-            for key in keys.as_object().unwrap().keys() {
+            // A top-level list the user put together, like the custom widgets.
+            let Some(keys) = keys.as_object() else {
+                assert!(all.contains(&section.as_str()), "{section} is on no page, see keys_of");
+                continue;
+            };
+            for key in keys.keys() {
                 let name = format!("{section}.{key}");
                 assert!(all.contains(&name.as_str()), "{name} is on no page, see keys_of");
             }
