@@ -348,7 +348,7 @@ pub fn ring(on: bool) {
 
 /// Runs until the sender is dropped.
 fn discord_active(d: &IMMDevice) -> bool {
-    sessions(d).iter().any(|s| s.playing && s.exe.to_lowercase().contains("discord"))
+    device_sessions(d).iter().any(|s| s.playing && s.exe.to_lowercase().contains("discord"))
 }
 fn discord_voice(e: &IMMDeviceEnumerator) -> bool {
     [(eRender, eCommunications), (eRender, eMultimedia), (eCapture, eCommunications)].iter().any(|(flow, role)| unsafe { e.GetDefaultAudioEndpoint(*flow, *role) }.is_ok_and(|d| discord_active(&d)))
