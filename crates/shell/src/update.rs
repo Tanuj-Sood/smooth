@@ -1,6 +1,4 @@
-//! Looking for a new version, by hand only. Nothing is downloaded or installed from inside this
-//! build: a newer version is integrated by rebasing the fork. The handover below stays so a copy
-//! left by an older build can still put things back.
+//! Updating is manual only in this fork: look, report, never download or replace the build.
 use crate::jobs::{Link, Msg};
 use crate::{guard, win};
 use smooth_core::release::{self, Memory, Release, REPO};
@@ -9,9 +7,9 @@ use smooth_platform::util::thread;
 use smooth_platform::web;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
 /// What came of looking for a new version.
 pub enum Answer {
@@ -37,34 +35,25 @@ fn old(exe: &Path) -> PathBuf {
 }
 /// Once nobody needs them any more.
 pub fn clean() {
-    for f in [new(&exe()), old(&exe())] {
+    clean_beside(&exe());
+}
+pub fn clean_beside(exe: &Path) {
+    for f in [new(exe), old(exe)] {
         let _ = std::fs::remove_file(f);
     }
-}
-
-/// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// Smooth itself never sees a password or a token.
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
-    out.status.success().then_some(out.stdout)
 }
 
 pub fn look(link: &Link) {
     let link = link.clone();
     thread("update", move || {
-        let path = format!("repos/{REPO}/releases/latest");
-        let text = match web::get(&format!("https://api.github.com/{path}")) {
-            Err(e) if web::missing(&e) => Ok(gh(&[&path]).map(|b| String::from_utf8_lossy(&b).into_owned())),
-            r => r.map(Some),
-        };
-        link.send(Msg::Release(match text {
-            Ok(t) => t.and_then(|t| release::read(&t)).map_or(Answer::Nothing, Answer::Newest),
+        link.send(Msg::Release(match web::get(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
+            Ok(t) => release::read(&t).map_or(Answer::Nothing, Answer::Newest),
+            Err(e) if web::missing(&e) => Answer::Nothing,
             Err(_) => Answer::Silence,
         }));
     });
 }
 
-/// `Some(true)`: it has ended well. `None`: it is still running after that time.
 fn wait(p: &mut Child, time: Duration) -> Option<bool> {
     let since = Instant::now();
     loop {
@@ -83,6 +72,7 @@ fn wait(p: &mut Child, time: Duration) -> Option<bool> {
 pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     if !guard::ended(pid, Duration::from_secs(20)) {
         smooth_platform::wins::end(pid);
+        guard::ended(pid, Duration::from_secs(5));
     }
     let me = exe();
     // smooth.old.exe → smooth.exe
@@ -97,6 +87,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
         None if win::there() => true,
         None => {
             let _ = p.kill();
+            let _ = p.wait();
             false
         }
     });
@@ -105,7 +96,7 @@ pub fn hand_over(pid: u32, version: &str, args: &[String]) {
     }
     // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
     let _ = std::fs::remove_file(new(&exe));
-    if std::fs::rename(&exe, new(&exe)).and_then(|_| std::fs::rename(&me, &exe)).is_ok() {
+    if std::fs::rename(&exe, new(&exe)).and_then(|_| std::fs::rename(&me, &exe).inspect_err(|_| drop(std::fs::rename(new(&exe), &exe)))).is_ok() {
         let mut m: Memory = store::load(&memory_file());
         m.failed = version.into();
         let _ = store::save(&memory_file(), &m);

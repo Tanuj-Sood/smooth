@@ -1,4 +1,4 @@
-//! A new version: what is new in it. Report only; nothing is downloaded or installed from here.
+//! A new version: what is new in it, and the button that brings it.
 use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
@@ -93,8 +93,8 @@ pub fn draw(ui: &mut Ui) {
         foot.cut_right(6.0);
     };
     if newer {
-        // Report only: no download or install button in this build.
-        last(tr("Close"), Kind::Primary, Act::Close);
+        last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("See the release") }, Kind::Primary, Act::Update);
+        last(tr("Not now"), Kind::Quiet, Act::Close);
     } else {
         last(tr("Close"), Kind::Normal, Act::Close);
     }

@@ -48,6 +48,39 @@ fn shared(folder: &str) -> bool {
     let v: Vec<&str> = folder.split('\\').collect();
     v.len() < 2 || v.len() == 3 && v[1] == "users" || all.contains(v.last().unwrap()) || v[1] == "windows"
 }
+/// "Version" in our languages, without accents and in small letters.
+const VERSION: [&str; 30] = [
+    "version",
+    "versione",
+    "versao",
+    "verze",
+    "verzio",
+    "wersja",
+    "версия",
+    "surum",
+    "版本",
+    "バージョン",
+    "버전",
+    "versi",
+    "versio",
+    "versie",
+    "versija",
+    "versioon",
+    "versiune",
+    "versjon",
+    "verzia",
+    "verzija",
+    "razlicica",
+    "εκδοση",
+    "нұсқа",
+    "версія",
+    "الاصدار",
+    "اصدار",
+    "نسخه",
+    "संस्करण",
+    "ভার্সন",
+    "เวอร์ชัน",
+];
 /// The name without what changes from version to version: `7-Zip 24.08 (x64)` → `7-zip`.
 fn plain(name: &str) -> String {
     let (mut s, mut depth) = (String::new(), 0);
@@ -62,7 +95,7 @@ fn plain(name: &str) -> String {
     let extra = |w: &&str| {
         let v = w.trim_start_matches('v');
         let number = v.contains('.') && v.chars().all(|c| c.is_ascii_digit() || c == '.');
-        !number && !["x64", "x86", "64-bit", "32-bit", "version", "wersja", "-"].contains(w)
+        !number && !["x64", "x86", "64-bit", "32-bit", "-"].contains(w) && !VERSION.contains(w)
     };
     let s = s.split_whitespace().filter(extra).collect::<Vec<_>>().join(" ");
     s.strip_prefix("microsoft ").map(String::from).unwrap_or(s)
@@ -116,11 +149,9 @@ impl Entries {
         };
         let mut best: Vec<(usize, &Entry)> = self.0.iter().map(|k| (score(k), &k.entry)).filter(|e| e.0 > 0).collect();
         best.sort_by_key(|e| std::cmp::Reverse(e.0));
-        match best[..] {
-            [] => None,
-            [a, b, ..] if a.0 == b.0 && a.1.command != b.1.command => None,
-            [a, ..] => Some(a.1),
-        }
+        let first = *best.first()?;
+        // All that fit equally well have to agree on what to start.
+        best.iter().take_while(|e| e.0 == first.0).all(|e| e.1.command == first.1.command).then_some(first.1)
     }
 }
 /// What to ask about: the app, or what goes with it if that is known by another name.
@@ -143,9 +174,19 @@ pub fn split(line: &str, exists: impl Fn(&str) -> bool) -> (String, String) {
 }
 /// Windows Installer writes down how to change a program. This is how to remove it.
 pub fn msi(line: &str) -> String {
-    let low = line.to_lowercase();
-    match low.find("msiexec").and(low.find("/i{")) {
-        Some(i) => format!("{}/X{}", &line[..i], &line[i + 2..]),
+    let line = line.trim();
+    let (program, args) = split(line, |_| true);
+    let name = program.rsplit('\\').next().unwrap_or_default();
+    if !["msiexec", "msiexec.exe"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        return line.to_string();
+    }
+    // `/I{…}`, `/i {…}` and `/I "{…}"` are all the same to it.
+    let install = |i: &usize| {
+        let product = args.get(*i..*i + 2).filter(|s| s.eq_ignore_ascii_case("/i")).map(|_| args[*i + 2..].trim_start_matches([' ', '"']));
+        product.is_some_and(|p| p.starts_with('{')) && (*i == 0 || args[..*i].ends_with(' '))
+    };
+    match (0..args.len()).find(install) {
+        Some(i) => format!("{}{}/X{}", &line[..line.len() - args.len()], &args[..i], &args[i + 2..]),
         None => line.to_string(),
     }
 }
@@ -178,6 +219,14 @@ mod tests {
         assert_eq!(found(&l, "Paint", ""), None);
     }
     #[test]
+    fn the_word_version_in_every_language() {
+        for l in crate::i18n::locales() {
+            let word = l.text("Version");
+            // It is two words in Vietnamese.
+            assert!(word.contains(' ') || plain(&format!("Dock {word} 3.1")) == "dock", "{}: {word}", l.code);
+        }
+    }
+    #[test]
     fn the_neighbour_is_left_alone() {
         let l = [
             e("Loop Hero", r"C:\Program Files (x86)\Steam\steamapps\common\Loop Hero", "", r#""C:\Program Files (x86)\Steam\steam.exe" steam://uninstall/1282730"#),
@@ -193,6 +242,12 @@ mod tests {
         assert_eq!(found(&l, "Editor", r"D:\Stuff\Editor\e.exe"), Some("Editor"));
         assert_eq!(found(&l, "Twin", r"D:\Twins\twin.exe"), None);
         assert_eq!(found(&l, "Twin B", r"D:\Twins\b.exe"), Some("Twin B"));
+        // Listed twice, the first of them does not outvote the other, whatever the order.
+        let (a, b) = (e("Twin A", "", "", r"D:\Twins\un.exe /a"), e("Twin B", "", "", r"D:\Twins\un.exe /b"));
+        for l in [[&a, &a, &b], [&a, &b, &a], [&b, &a, &a]] {
+            assert_eq!(found(&l.map(Entry::clone), "Twin", r"D:\Twins\twin.exe"), None);
+        }
+        assert_eq!(found(&[a.clone(), a], "Twin", r"D:\Twins\twin.exe"), Some("Twin A"));
         // A part of a name is not the name, and a longer folder is another one.
         assert_eq!(found(&l, "Edit", r"D:\Stuff\Editor2\e.exe"), None);
     }
@@ -223,6 +278,14 @@ mod tests {
         assert_eq!(msi("MsiExec.exe /I{AB}"), "MsiExec.exe /X{AB}");
         assert_eq!(msi("MsiExec.exe /X{AB}"), "MsiExec.exe /X{AB}");
         assert_eq!(msi(r"C:\a.exe /i{AB}"), r"C:\a.exe /i{AB}");
+        assert_eq!(msi(r"C:\İ\MsiExec.exe /I{AB}"), r"C:\İ\MsiExec.exe /X{AB}");
+        assert_eq!(msi(r"C:\İİ\MsiExec.exe /I{Я}"), r"C:\İİ\MsiExec.exe /X{Я}");
+        assert_eq!(msi("MsiExec.exe /I {AB}"), "MsiExec.exe /X {AB}");
+        assert_eq!(msi("msiexec /qb /i \"{AB}\" /norestart"), "msiexec /qb /X \"{AB}\" /norestart");
+        assert_eq!(msi(r#""C:\Program Files\msiexec.exe" /I {AB}"#), r#""C:\Program Files\msiexec.exe" /X {AB}"#);
+        for other in [r"C:\Tools\msiexec-helper.exe /I{AB}", r#"helper.exe "MsiExec.exe" /I{AB}"#, r"MsiExec.exe /L*v C:\Logs\/I{AB}.log", r"MsiExec.exe /i C:\setup.msi"] {
+            assert_eq!(msi(other), other);
+        }
     }
     #[test]
     fn the_question_names_what_goes() {
